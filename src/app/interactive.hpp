@@ -59,7 +59,7 @@ public:
 
 private:
     void handle(const ui::key& k, bool allow_lua = true);
-    void submit();
+    void submit(bool steering = false);
     void handle_login(const ui::key& k);
     void login_command(std::string_view arg);
     void logout_command(std::string_view arg);
@@ -172,6 +172,7 @@ private:
     std::mutex mutex_;
     std::deque<ui_event> queue_;
     std::vector<std::string> steering_;  // guarded by mutex_
+    std::deque<std::string> pending_messages_;  // UI thread; FIFO messages waiting for the next turn
     std::thread worker_;
     std::optional<model_list> setup_models_result_;  // Read by the UI after joining the worker.
     cancel_token cancel_;

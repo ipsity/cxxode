@@ -34,10 +34,10 @@ void interactive_ui::cancel() {
     if (ask_) answer_ask(answer::no);
 }
 
-void interactive_ui::submit() {
+void interactive_ui::submit(bool steering) {
     auto text = editor_.text();
     while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) text.pop_back();
-    if (text.empty()) return;
+    if (text.empty() && !(busy_ && steering && !pending_messages_.empty())) return;
 
     // Handle palette selection
     const auto items = palette_items();
@@ -50,7 +50,7 @@ void interactive_ui::submit() {
 
     const auto name = std::string_view(text).substr(0, text.find_first_of(" \t\r\n"));
     const bool credentials = name == "/login" || name == "/logout";
-    if (!credentials) {
+    if (!credentials && !text.empty()) {
         app_.history.add(text);
         editor_.remember(text);
     }
@@ -69,11 +69,25 @@ void interactive_ui::submit() {
         return;
     }
     if (busy_) {
-        // Steering: delivered with the next tool results, or as the next turn.
-        std::lock_guard lock(mutex_);
-        steering_.push_back(text);
+        if (steering && text.empty()) {
+            std::lock_guard lock(mutex_);
+            if (pending_messages_.empty()) return;
+            text = std::move(pending_messages_.front());
+            pending_messages_.pop_front();
+            app_.history.add(text);
+            editor_.remember(text);
+        } else if (!steering) {
+            pending_messages_.push_back(text);
+            section("user");
+            screen_.commit(ui::paint(ui::tone::accent_bold, "[QUEUED] ") + text);
+            return;
+        }
+        {
+            std::lock_guard lock(mutex_);
+            steering_.push_back(text);
+        }
         section("user");
-        screen_.commit(ui::layout({{text, ui::tone::dim}}, size_.columns - 1, {ui::paint(ui::tone::dim, "› "), 2}, {"  ", 2}));
+        screen_.commit(ui::paint(ui::tone::success, "[STEERING] ") + text);
         return;
     }
     start_turn(std::move(text));
@@ -159,6 +173,9 @@ void interactive_ui::handle(const ui::key& k, bool allow_lua) {
     switch (k.kind) {
         case key_kind::character: editor_.insert(k.text); palette_index_ = 0; break;
         case key_kind::newline: editor_.insert("\n"); break;
+        case key_kind::ctrl_enter:
+            submit(true);
+            break;
         case key_kind::enter:
             // A trailing backslash continues the draft on a new line.
             if (!editor_.empty() && editor_.text().back() == '\\' && editor_.cursor() == editor_.text().size()) {

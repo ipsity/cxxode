@@ -302,6 +302,17 @@ std::vector<std::string> interactive_ui::activity_rows() const {
     } else if (!busy_ && !ask_ && !request_summary_.empty()) {
         rows.push_back(" " + paint(tone::dim, request_summary_));
     }
+    if (!pending_messages_.empty()) {
+        const auto count = pending_messages_.size();
+        rows.push_back(" " + paint(tone::accent_bold, "[QUEUED " + std::to_string(count) + "]") +
+                       paint(tone::dim, " waiting for the current turn"));
+        const auto preview_count = std::min<std::size_t>(3, count);
+        for (std::size_t i = 0; i < preview_count; ++i) {
+            rows.push_back("   " + paint(tone::accent, std::to_string(i + 1) + ". ") +
+                           text::keep_head(ui::one_line(pending_messages_[i]), std::max(1, columns - 7)));
+        }
+        if (count > preview_count) rows.push_back("   " + paint(tone::dim, "+" + std::to_string(count - preview_count) + " more queued"));
+    }
     return rows;
 }
 
@@ -381,6 +392,9 @@ std::vector<std::string> interactive_ui::footer_rows(int& cursor_row, int& curso
         return rows;
     }
 
+    if (busy_) {
+        rows.push_back(" " + paint(tone::dim, "Enter queue  ·  Ctrl+Enter steer (empty draft: release next queued)"));
+    }
     const bool show_borders = size_.rows >= (ask_ ? 7 : 5);
     const bool show_status = show_borders || (!ask_ && size_.rows >= 3);
     const int chrome = (show_borders ? 2 : 0) + (show_status ? 1 : 0);

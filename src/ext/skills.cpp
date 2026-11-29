@@ -68,6 +68,7 @@ std::vector<tool> make_skill_tools(const std::vector<skill>& skills) {
         {"required", {"name"}}
     };
     t.access = tool_access::read;
+    t.label = [](const json& input) { return input.value("name", std::string("skill")); };
     t.run = [skills](const json& input, tool_context&) -> tool_output {
         const auto name = input.value("name", std::string{});
         if (name.empty()) return {"Skill name is required.", true, "缺少名称", ""};
@@ -75,7 +76,7 @@ std::vector<tool> make_skill_tools(const std::vector<skill>& skills) {
         if (it == skills.end()) return {"Unknown skill: " + name, true, "未知 skill", ""};
         const auto text = read_file(it->path);
         if (!text) return {"Could not load skill " + name, true, "加载失败", ""};
-        return {parse_frontmatter(*text).second, false, "已加载", ""};
+        return {parse_frontmatter(*text).second, false, "已加载 skill: " + name, ""};
     };
     return {std::move(t)};
 }

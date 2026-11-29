@@ -377,6 +377,10 @@ void interactive_ui::apply(ev_done& e) {
         std::string joined;
         for (auto& s : leftover) joined += (joined.empty() ? "" : "\n") + s;
         editor_.set(joined);
+    } else if (!pending_messages_.empty() && r.stop != stop_reason::cancelled) {
+        auto next = std::move(pending_messages_.front());
+        pending_messages_.pop_front();
+        start_turn(std::move(next));
     }
 }
 
