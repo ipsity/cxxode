@@ -266,17 +266,6 @@ bool valid_api_key(std::string_view key) {
     return !key.empty() && key.find_first_of("\r\n") == std::string_view::npos && key.find('\0') == std::string_view::npos;
 }
 
-void select_provider(json& data, const std::string& provider) {
-    const auto model = data.find("model");
-    const auto model_provider = data.find("model_provider");
-    if (model != data.end() && model->is_string() &&
-        (model_provider == data.end() || !model_provider->is_string())) {
-        const auto selected = data.find("provider");
-        data["model_provider"] = selected != data.end() && selected->is_string() ? selected->get<std::string>() : "anthropic";
-    }
-    data["provider"] = provider;
-}
-
 } // namespace
 
 std::optional<std::string> resolve_provider(const settings& s, const std::string& name, provider_config& out) {
@@ -337,13 +326,6 @@ bool import_windows_credential(settings& s, const std::string& provider) {
     return saved;
 }
 
-bool save_provider_selection(const std::string& provider, const fs::path& settings_path) {
-    return update_store(settings_path, [&](json& data) -> std::optional<bool> {
-        select_provider(data, provider);
-        return true;
-    });
-}
-
 bool valid_provider_id(std::string_view name) {
     constexpr std::string_view alphanumeric = "abcdefghijklmnopqrstuvwxyz0123456789";
     return !name.empty() && alphanumeric.find(name.front()) != std::string_view::npos &&
@@ -382,17 +364,16 @@ bool save_new_provider(settings& s, const provider_entry& entry) {
     auto saved = entry;
     if (!valid_provider_id(saved.name) || s.providers.contains(saved.name) ||
         !normalize_provider_base_url(saved.kind, saved.base_url) ||
-        saved.default_model.empty() ||
         std::ranges::any_of(saved.default_model, [](unsigned char c) { return c <= ' ' || c == 127; }) ||
         (saved.auth != credential_mode::api_key && saved.auth != credential_mode::bearer) ||
         !valid_api_key(saved.api_key)) return false;
     if (!update_store(s.user_settings_path, [&](json& data) -> std::optional<bool> {
         auto& providers = data["providers"];
         if ((!providers.is_null() && !providers.is_object()) || providers.contains(saved.name)) return std::nullopt;
-        providers[saved.name] = {{"protocol", protocol_name(saved.kind)}, {"base_url", saved.base_url},
-                                {"model", saved.default_model}, {"api_key", saved.api_key},
-                                {"auth", saved.auth == credential_mode::bearer ? "bearer" : "api-key"}};
-        select_provider(data, saved.name);
+        auto& definition = providers[saved.name];
+        definition = {{"protocol", protocol_name(saved.kind)}, {"base_url", saved.base_url},
+                      {"api_key", saved.api_key}, {"auth", saved.auth == credential_mode::bearer ? "bearer" : "api-key"}};
+        if (!saved.default_model.empty()) definition["model"] = saved.default_model;
         return true;
     })) return false;
     s.providers.emplace(saved.name, std::move(saved));
@@ -402,6 +383,7 @@ bool save_new_provider(settings& s, const provider_entry& entry) {
 bool save_model_selection(const std::string& provider, const std::string& model, const fs::path& settings_path) {
     if (provider.empty() || model.empty()) return false;
     return update_store(settings_path, [&](json& data) -> std::optional<bool> {
+        data["provider"] = provider;
         data["model"] = model;
         data["model_provider"] = provider;
         return true;

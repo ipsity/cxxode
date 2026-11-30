@@ -8,8 +8,8 @@
 ## 快速开始
 
 1. 从 [GitHub Releases](https://github.com/ipsity/lay-code/releases/latest) 下载 `ode-<version>-windows-x64.zip`，解压并将 `ode.exe` 放入 PATH。
-2. 在终端运行 `ode login`，按提示保存 API 密钥。
-3. 进入项目目录运行 `ode`。
+2. 在终端运行 `ode login`，按提示保存当前服务商（初始为 `anthropic`）的 API 密钥。
+3. 进入项目目录运行 `ode`。如需使用别的服务商，先通过 `/login` 配置，再通过 `/model` 选择服务商和模型。
 
 密钥保存在 `%USERPROFILE%\.ode\settings.json`。该文件以明文保存，请勿将其提交到版本控制。`ode logout [provider]` 可删除密钥；旧版 ode 保存在 Windows 凭据管理器中的密钥可通过 `ode login [provider] --import-windows-credential` 显式导入。环境变量中的 provider 密钥不会用于连接解析。
 
@@ -39,7 +39,9 @@ ode --help                  查看全部启动参数
 
 内置 provider 为 Anthropic、OpenAI 和 DeepSeek。运行 `/login`，选择「使用 API Key」及要连接的服务商。使用 `/login <provider>` 或 `ode login [provider]` 可直接录入或更新密钥。
 
-选择「第三方服务商」→「添加第三方服务商」，填写服务商 ID、协议、Base URL 和 API Key。ode 会查询模型列表供你选择默认模型，也可手动输入模型 ID。Base URL 可包含服务商要求的路径，例如 `https://gateway.example.com/api/v1`。
+选择「第三方服务商」→「添加第三方服务商」，填写服务商 ID、协议、Base URL 和 API Key，然后保存。Base URL 可包含服务商要求的路径，例如 `https://gateway.example.com/api/v1`。
+
+切换模型时运行 `/model`，按本地 ID（例如 `my-gateway`）选择已配置的服务商，然后从该服务商的列表中选择模型。确认后，ode 会保存服务商与模型作为下次启动的用户级默认值。也可以用 `/model [服务商] <模型 ID>` 直接指定，省略服务商时使用当前服务商。
 
 provider、模型和连接设置位于用户级 `%USERPROFILE%\.ode\settings.json`。例如：
 

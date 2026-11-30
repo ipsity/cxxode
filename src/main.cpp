@@ -191,10 +191,8 @@ int main(int argc, char** argv) {
             ui::write_stream(true, "\n");
             if (!save_credential(a.config, name, key)) return fail("could not save api_key to user .ode/settings.json");
         }
-        if (!save_provider_selection(name, a.config.user_settings_path)) {
-            return fail("key saved, but could not persist the provider selection");
-        }
-        ui::write_stream(true, "Saved API key and selected " + name + "\n");
+        ui::write_stream(true, "Saved API key for " + name + "\n");
+        if (name != a.config.provider) ui::write_stream(true, "Use /model in an interactive session to select " + name + ".\n");
         return 0;
     }
 
@@ -210,6 +208,10 @@ int main(int argc, char** argv) {
 
     if (list_models) {
         return cmd_models(a, "");
+    }
+    const auto startup_model = model.empty() ? configured_model(a.config, a.config.provider) : model;
+    if (startup_model.empty() && (print || rpc_mode)) {
+        return fail("No model selected for " + a.config.provider + "; use --model <model-id>.");
     }
 
     if (!mode_text.empty()) {
@@ -295,7 +297,7 @@ int main(int argc, char** argv) {
         return warnings;
     };
 
-    a.set_model(model.empty() ? configured_model(a.config, a.config.provider) : model);
+    a.set_model(startup_model);
     a.core->system = build_system_prompt(workspace, shell_name(), load_memory(workspace));
     a.core->system += skills_system_prompt(a.skills);
 
