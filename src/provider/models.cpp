@@ -40,7 +40,7 @@ std::string models_url(const provider_config& config) {
     return base + "/models";
 }
 
-model_list list_models(const provider_config& config, cancel_token* setup_cancel) {
+model_list list_models(const provider_config& config, cancel_token* cancel) {
     http_request req;
     req.method = "GET";
     req.headers = {{"accept", "application/json"}};
@@ -53,13 +53,12 @@ model_list list_models(const provider_config& config, cancel_token* setup_cancel
     }
 
     cancel_token local_cancel;
-    if (setup_cancel) {
+    if (cancel) {
         req.timeout_ms = 8000;
         req.follow_redirects = false;
     }
     std::string body;
-    const auto result = http_send(req, [&](std::string_view chunk) { body += chunk; },
-                                  setup_cancel ? *setup_cancel : local_cancel);
+    const auto result = http_send(req, [&](std::string_view chunk) { body += chunk; }, cancel ? *cancel : local_cancel);
     if (result.cancelled) return {{}, "已取消获取模型"};
     if (result.status != 200 || !result.error.empty()) {
         const auto error = result.status == 0 || result.status == 200 ? "无法读取模型列表（连接失败或超时）"

@@ -103,8 +103,17 @@ void interactive_ui::handle(const ui::key& k, bool allow_lua) {
         handle_login(k);
         return;
     }
-    if (setup_ && (setup_->field || setup_->fetching)) {
+    if (setup_ && setup_->field) {
         handle_provider_setup(k);
+        return;
+    }
+    if (model_lookup_) {
+        if (k.kind == key_kind::escape) {
+            cancel();
+        } else if (k.kind == key_kind::ctrl && k.letter == 'c') {
+            model_lookup_->return_to_providers = false;
+            cancel();
+        }
         return;
     }
     // Selection mode takes priority

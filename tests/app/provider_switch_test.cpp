@@ -36,28 +36,7 @@ void write_settings(const fs::path& path, std::string_view content) {
 
 } // namespace
 
-TEST_CASE("provider selection persists without replacing other settings") {
-    const auto directory = fs::temp_directory_path() /
-        ("ode-provider-selection-" + std::to_string(std::random_device{}()));
-    fs::create_directories(directory);
-    const auto path = directory / "settings.json";
-    {
-        std::ofstream out(path);
-        out << R"({"model":"custom-model","providers":{"deepseek":{"base_url":"https://gateway"}}})";
-    }
-
-    REQUIRE(save_provider_selection("deepseek", path));
-    REQUIRE(save_provider_selection("deepseek", path));
-    const auto saved = json::parse(*read_file(path));
-    CHECK(saved["provider"] == "deepseek");
-    CHECK(saved["model"] == "custom-model");
-    CHECK(saved["model_provider"] == "anthropic");
-    CHECK(saved["providers"]["deepseek"]["base_url"] == "https://gateway");
-    CHECK_FALSE(saved.contains("api_key"));
-    fs::remove_all(directory);
-}
-
-TEST_CASE("third-party provider setup saves the definition and selection together") {
+TEST_CASE("third-party provider setup saves the connection without selecting it") {
     temp_directory dir;
     const auto home = dir.path / "home";
     const auto workspace = dir.path / "project";
@@ -67,20 +46,22 @@ TEST_CASE("third-party provider setup saves the definition and selection togethe
     auto s = load_settings(workspace);
     auto stale = s;
     const provider_entry gateway{"gateway", protocol::anthropic, "https://gateway.example/api/v1/",
-                                 "vendor/model", credential_mode::bearer, "fixture-key"};
+                                 {}, credential_mode::bearer, "fixture-key"};
     REQUIRE(save_new_provider(s, gateway));
     CHECK(s.provider == "openai");
     CHECK_FALSE(save_new_provider(stale, gateway));
     CHECK_FALSE(stale.providers.contains("gateway"));
 
     const auto data = json::parse(*read_file(store));
-    CHECK(data["provider"] == "gateway");
-    CHECK(data["model_provider"] == "openai");
+    CHECK(data["provider"] == "openai");
+    CHECK(data["model"] == "old-model");
+    CHECK_FALSE(data.contains("model_provider"));
     CHECK(data["extra"] == 17);
     CHECK(data["providers"]["gateway"]["base_url"] == "https://gateway.example/api");
+    CHECK_FALSE(data["providers"]["gateway"].contains("model"));
     const auto loaded = load_settings(workspace);
-    CHECK(loaded.provider == "gateway");
-    CHECK(configured_model(loaded, "gateway") == "vendor/model");
+    CHECK(loaded.provider == "openai");
+    CHECK(configured_model(loaded, "gateway").empty());
     CHECK(configured_model(loaded, "openai") == "old-model");
     provider_config connection;
     REQUIRE_FALSE(resolve_provider(loaded, "gateway", connection));
@@ -113,16 +94,22 @@ TEST_CASE("provider setup accepts API roots and rejects complete endpoint URLs")
     }
 }
 
-TEST_CASE("model selection persists with its provider") {
-    const auto directory = fs::temp_directory_path() /
-        ("ode-model-selection-" + std::to_string(std::random_device{}()));
-    fs::create_directories(directory);
-    const auto path = directory / "settings.json";
+TEST_CASE("model selection persists its active provider without replacing connection settings") {
+    temp_directory dir;
+    const auto home = dir.path / "home";
+    scoped_env profile("USERPROFILE", home.string());
+    const auto path = home / ".ode" / "settings.json";
+    write_settings(path, R"({"provider":"openai","model":"old-model",
+        "providers":{"gateway":{"base_url":"https://gateway.example","api_key":"fixture-key"}}})");
     REQUIRE(save_model_selection("gateway", "custom-model", path));
     const auto saved = json::parse(*read_file(path));
+    CHECK(saved["provider"] == "gateway");
     CHECK(saved["model"] == "custom-model");
     CHECK(saved["model_provider"] == "gateway");
-    fs::remove_all(directory);
+    CHECK(saved["providers"]["gateway"]["api_key"] == "fixture-key");
+    const auto loaded = load_settings(dir.path / "project");
+    CHECK(loaded.provider == "gateway");
+    CHECK(configured_model(loaded, loaded.provider) == "custom-model");
 }
 
 TEST_CASE("official provider model context windows use provider metadata") {
@@ -169,7 +156,7 @@ TEST_CASE("unreported custom model context uses the 272k default") {
     CHECK(current.core->context_window == 272000);
 }
 
-TEST_CASE("switching providers updates the live client and default model") {
+TEST_CASE("choosing a provider's model updates the shared client and model metadata") {
     temp_directory dir;
     app current;
     current.config.user_settings_path = dir.path / "settings.json";
@@ -184,10 +171,15 @@ TEST_CASE("switching providers updates the live client and default model") {
     current.model_provider = make_provider(current.provider_cfg);
     const auto* client = current.model_provider.get();
     current.core = std::make_unique<agent>(*current.model_provider, std::vector<tool>{}, current.permissions, fs::current_path());
-    current.config.model_overrides["anthropic"] = "custom-anthropic-model";
     current.set_model("claude-opus-4-8");
+    const auto before = json::parse(*read_file(current.config.user_settings_path));
+    CHECK_FALSE(before.contains("provider"));
+    CHECK_FALSE(before.contains("model"));
+    CHECK(current.config.provider == "anthropic");
+    CHECK(current.provider_cfg.name == "anthropic");
+    CHECK(current.core->model == "claude-opus-4-8");
 
-    CHECK_FALSE(current.use_provider("deepseek"));
+    CHECK_FALSE(current.select_model("deepseek", "deepseek-v4-pro", 512000));
     CHECK(current.model_provider.get() == client);
     CHECK(current.config.provider == "deepseek");
     CHECK(current.provider_cfg.name == "deepseek");
@@ -196,17 +188,15 @@ TEST_CASE("switching providers updates the live client and default model") {
     CHECK(current.provider_cfg.api_key == "deepseek-key");
     CHECK(known_model_context_window(current.provider_cfg, "deepseek-v4-pro") == 1048576);
     CHECK(known_model_context_window(current.provider_cfg, "deepseek-coder") == 0);
-    CHECK(current.core->model == "deepseek-flash");
-    CHECK(current.core->context_window == 1048576);
+    CHECK(current.core->model == "deepseek-v4-pro");
+    CHECK(current.core->context_window == 512000);
+    CHECK(current.config.model_overrides.at("deepseek") == "deepseek-v4-pro");
 
-    current.core->model = "custom-deepseek-model";
     REQUIRE(save_credential(current.config, "deepseek", "rotated-key"));
-    CHECK_FALSE(current.use_provider("deepseek"));
+    current.refresh_credentials();
     CHECK(current.provider_cfg.api_key == "rotated-key");
-    CHECK(current.core->model == "custom-deepseek-model");
-
-    CHECK_FALSE(current.use_provider("anthropic"));
-    CHECK(current.core->model == "custom-anthropic-model");
+    CHECK(current.core->model == "deepseek-v4-pro");
+    CHECK(current.core->context_window == 512000);
 }
 
 TEST_CASE("provider switching rejects unknown providers without changing the active one") {
@@ -219,11 +209,15 @@ TEST_CASE("provider switching rejects unknown providers without changing the act
     current.core = std::make_unique<agent>(*current.model_provider, std::vector<tool>{}, current.permissions, fs::current_path());
     current.set_model("claude-sonnet-4-6");
 
-    const auto error = current.use_provider("missing");
+    const auto error = current.select_model("missing", "other-model");
     REQUIRE(error);
     CHECK(error->find("Unknown provider") != std::string::npos);
+    current.config.providers["gateway"] = {
+        "gateway", protocol::openai_chat, "https://gateway.example/v1", {}, credential_mode::api_key};
+    CHECK(current.select_model("gateway", "other-model").has_value());
     CHECK(current.config.provider == "anthropic");
     CHECK(current.provider_cfg.name == "anthropic");
+    CHECK(current.core->model == "claude-sonnet-4-6");
 }
 
 TEST_CASE("only ode settings select the provider and only user settings configure its endpoint") {
