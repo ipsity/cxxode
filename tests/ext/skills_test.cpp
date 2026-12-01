@@ -71,6 +71,14 @@ TEST_CASE("skill loading is read-only and does not require execute permission") 
     const auto tools = make_skill_tools(load_skills(temp));
     REQUIRE(tools.size() == 1);
     CHECK(tools.front().access == tool_access::read);
+    CHECK(tools.front().label({{"name", "example"}}) == "example");
+    tool_context context;
+    const auto loaded = tools.front().run({{"name", "example"}}, context);
+    CHECK_FALSE(loaded.is_error);
+    CHECK(loaded.summary == "已加载 skill: example");
+    const auto unknown = tools.front().run({{"name", "missing"}}, context);
+    CHECK(unknown.is_error);
+    CHECK(unknown.text == "Unknown skill: missing");
 
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);

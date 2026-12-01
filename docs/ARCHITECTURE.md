@@ -26,7 +26,7 @@ Windows 原生终端 coding agent，C++20，单个静态链接的 `ode.exe`。
 1. **分层失效**。`core` 依赖 `config`、`hooks`、`ui`（`core/rpc.cpp` 引用 `ui/term.hpp`）。`config` 与 `hooks` 互相引用。`commands` 引用 `app`，而 `app` 又引用 `commands`。`skills/make_tools.cpp` 依赖 `agents` 和 `mcp`。
 2. **投机代码约 3700 行**。`src/innovation/`、`src/performance/`、`ui/dialog_renderer.hpp` 没有任何调用方。`SmartToolScheduler` 从未启用，`ToolAccess access_control` 没有使用者。`ui/theme.*` 和 `theme/theme.*` 是两套主题实现。
 3. **生态兼容实际不可用**：
-   - MCP stdio 用了 `Content-Length` 帧格式。MCP 规范规定 stdio 消息以换行分隔，现有 MCP server 无法通信。
+   - 工具注册表原先同时承担可调用工具和模型声明列表，MCP 工具会全部进入模型请求。
    - Hooks 只认 `{"PreToolUse":[{"command":...}]}`。Claude Code 的格式是 `{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":...}]}]}`，所以用户现有的 hooks 会被静默跳过。stdin 字段名也和 Claude Code 不同（`tool`/`input` 对 `tool_name`/`tool_input`）。
 4. **自动压缩没有实现**。上下文超过 80% 时只会提示用户手动执行 `/compact`。
 5. **文档失控**。70 多份阶段报告（DAY/WEEK/PHASE/COMPLETE）互相矛盾，README 写的体积和启动数据也与实测不符。
@@ -50,7 +50,7 @@ base       cancel_token、json 别名、UTF-8 / 字符串小工具
 ### 依赖规则
 
 - 每层只依赖它下面的层，同层之间互不依赖。`ext` 内部的模块也互不引用，需要组合的地方放到 `main.cpp` 里装配。
-- `core` 不认识 hooks、MCP、skills。它只认两类东西：一个 `std::vector<tool>`，和一组 `tool_hooks` 回调（pre/post/prompt/stop）。`ext/hooks` 负责把 settings 里的配置转成这组回调。
+- `core` 不认识 hooks、MCP、skills。它只认工具注册表和一组 `tool_hooks` 回调（pre/post/prompt/stop）。`ext/hooks` 负责把 settings 里的配置转成这组回调。
 - `core` 不直接输出任何内容，所有输出都通过 `agent_events` 回调交给前端。
 - `nlohmann::json` 只允许出现在 `provider`、`config`、`session`、`ext/mcp`、`ext/hooks`、`ext/lua` 和 `app/rpc` 的协议边界。`tool` 的输入是个例外，它本身就是 JSON Schema 对象，保留 `json`。
 - 修改依赖关系时以 CMake 为准：每一层是一个 `STATIC` 库，`target_link_libraries` 只链接下层。违反分层就会链接失败，这样不用靠人工审查。
@@ -99,7 +99,7 @@ user text
 
 交互界面在终端备用屏幕上绘制。启动时把原屏幕可见的命令和输出放到对话区开头，恢复会话时接着显示会话中的消息。对话从窗口顶部向下排，填满后跟随新输出。滚轮或 Page Up / Page Down 只移动对话视窗，向上翻阅时保留当前起始行，向下翻到底后继续跟随。输入框和状态栏固定在窗口底部。打开 `/` 命令面板时，输入框上移并在下方显示候选项。
 
-模型文本、thinking 内容和 Bash 输出收到后逐段刷新。thinking 与普通回答通过独立事件传递，TUI 使用灰色斜体区分；生成期间活动区仅预览末尾四行并标记折叠行数，完整 thinking 内容保留在对话历史。工具参数增量只更新接收进度和字节数，不把不完整参数写入文件或交给工具执行；完整回复结束后仍须完成解析、校验和权限判断。活动区区分思考、回答生成、工具参数生成和工具执行，工具结果明确标记成功或失败。用户消息使用主题混合底色，模型回答正文保持终端默认色。服务商没有提供上下文窗口元数据时默认按 272K 管理上下文；请求默认设置 128K 输出 token，上游可有更低限制。Write 和 Edit 成功后显示有行数上限的增删预览。请求完成信息包括总耗时、首个输出耗时，以及可用时的 JSON 编码和网络/流阶段耗时，并在空闲状态栏显示。
+模型文本、thinking 内容和 Bash 输出收到后逐段刷新。thinking 与普通回答通过独立事件传递，TUI 使用灰色斜体区分；生成期间活动区仅预览末尾四行并标记折叠行数，完整 thinking 内容保留在对话历史。工具参数增量只更新接收进度和字节数，不把不完整参数写入文件或交给工具执行；完整回复结束后仍须完成解析、校验和权限判断。活动区区分思考、回答生成、工具参数生成和工具执行，工具结果明确标记成功或失败。用户消息使用主题混合底色，模型回答正文保持终端默认色。模型工作期间，Enter 将消息放入 FIFO 队列，Ctrl+Enter 将草稿作为 steering 注入当前轮；草稿为空时 Ctrl+Enter 会把队首提升为 steering。队列消息在当前轮结束后依次启动，界面用 `[QUEUED]`、`[STEERING]` 标签和队列预览区分两种状态。服务商没有提供上下文窗口元数据时默认按 272K 管理上下文；请求默认设置 128K 输出 token，上游可有更低限制。Write 和 Edit 成功后显示有行数上限的增删预览。请求完成信息包括总耗时、首个输出耗时，以及可用时的 JSON 编码和网络/流阶段耗时，并在空闲状态栏显示。
 
 RPC 的 `request_finished` 记录本地构造请求的 `build_ms`（包括复制历史），以及进入 provider 后的 `elapsed_ms` 和 `first_output_ms`。首个输出可以是文本、思考或工具名。HTTP provider 还提供 `encode_ms` 和 `http_ms`，分别记录 JSON 编码，以及编码后的 HTTP、重试等待和流解析。压缩请求带 `compact` 标记。`tool_finished` 提供工具执行耗时。没有对应计时数据时字段为 `null`。
 
@@ -111,11 +111,14 @@ RPC 的 `request_finished` 记录本地构造请求的 `build_ms`（包括复制
 |---|---|
 | settings.json | `permissions.allow/deny/defaultMode`、`hooks`、`mcpServers`、`env`、`model`。`.mcp.json` 也要读 |
 | Hooks | `{事件: [{matcher, hooks: [{type:"command", command, timeout}]}]}`。stdin 字段：`session_id`、`transcript_path`、`cwd`、`hook_event_name`、`tool_name`、`tool_input`、`tool_response`、`prompt`。退出码 2 表示阻止，stderr 回传给模型。stdout 输出的 JSON 中要支持 `decision`/`reason`。命令通过 `bash`（找不到时用 `cmd /c`）执行 |
-| MCP | stdio 传输，**换行分隔的 JSON-RPC**。支持 `initialize`、`tools/list`、`tools/call`，工具名格式为 `mcp__<server>__<tool>`。M3 再加 Streamable HTTP |
+| MCP | stdio 传输，**换行分隔的 JSON-RPC**。支持 `initialize`、`tools/list`、`tools/call`，工具名格式为 `mcp__<server>__<tool>`。服务配置 `exposure` 为 `direct`、`deferred` 或 `codemode`，默认 `codemode`。`direct` 工具进入模型请求；`deferred` 工具由 `tool_search` 搜索并加入后续请求；`codemode` 工具只经 Lua CodeMode 脚本调用。所有工具定义都保留在注册表中。M3 再加 Streamable HTTP |
+
 | Skills | `skills/<name>/SKILL.md`。系统提示里只放 name 和 description，正文由 `Skill` 工具按需加载 |
 | 斜杠命令 | `commands/*.md`，支持 `$ARGUMENTS`、`$1..$9` 和 frontmatter 里的 `description`、`allowed-tools` |
 | Subagents | `agents/*.md`，frontmatter 包含 `name`、`description`、`tools`、`model`。通过 `Task` 工具调用，子 agent 只返回最终文本 |
 | Plugins | `.claude-plugin/plugin.json` 所在目录，里面包含上面几类文件。安装就是解压到 `~/.ode/plugins/<name>/` |
+
+CodeMode 使用内嵌 Lua。脚本可通过 `search_tools`、`describe_tool`、`tools.call` 和 `tools.parallel` 发现并调用注册工具；嵌套调用仍经过 Agent 的权限与 Hook 管线。每个批次最多并发 4 个工具，结果按脚本提交顺序返回。脚本执行环境不提供文件、进程和网络 API。
 
 ## 6. Lua 扩展
 
@@ -187,9 +190,10 @@ Lua 用来做进程内扩展，覆盖两类需求：高频 hook（在 Windows �
 - `/mode` 和 `Shift+Tab` 切换 `plan`、`auto`、`yolo` 权限档位并保存选择。`auto` 是默认交互档位；旧配置值 `default` 仍兼容读取。交互模式启动时按 `--permission`、上次选择、`permissions.defaultMode` 的顺序决定档位。打印和 RPC 模式沿用各自的启动规则。
 - 首次运行没有密钥时，交互界面仍可打开并运行 `/login`，发起模型请求时提示登录。打印、RPC 和模型列表模式在凭据缺失时提示处理方式并以退出码 2 退出。
 - Provider 定义和地址取自内置默认值和 `%USERPROFILE%\.ode\settings.json`。工作区 `.ode/settings.json` 只能为已定义的 provider 选择 provider 和模型。`.claude` 的连接字段和 `ANTHROPIC_*`、`OPENAI_*`、`DEEPSEEK_*` 环境变量不参与连接解析。现有扩展及指令的加载规则继续适用。
-- `/login` 的 API Key 菜单支持添加第三方服务商。向导用待保存的连接配置查询模型列表，并支持手动输入默认模型。确认后在一次用户设置更新中写入服务商定义和选择，再切换当前会话。
+- `/login` 的 API Key 菜单用来新增第三方服务商的连接配置或更新已有服务商的密钥。若更新当前服务商的密钥，只刷新当前连接的鉴权。
+- `/model` 先列出可用的服务商本地 ID，再查询所选服务商的模型列表。列表支持手动输入模型 ID。确认模型时切换当前会话的服务商和模型，并在同一次用户设置更新中保存这两个选择。
 - `ode login [provider]` 和 `/login <provider>` 将密钥以明文写入 `%USERPROFILE%\.ode\settings.json` 的 `providers.<name>.api_key`。这个字段仅在用户级配置生效。`ode logout [provider]` 和 `/logout [provider]` 删除该字段。旧 Windows 凭据可通过 `ode login [provider] --import-windows-credential` 显式导入。
-- 推荐在 `providers.<name>.model` 设置默认模型。顶层 `model` 归属同一配置层选中的 provider，也可用 `model_provider` 指明归属。命令行 `--model` 只覆盖当次启动。
+- 推荐在 `providers.<name>.model` 设置默认模型。顶层 `model` 归属同一配置层选中的 provider，也可用 `model_provider` 指明归属。命令行 `--model` 只覆盖当次启动。服务商尚无默认模型时，在交互界面用 `/model` 选择模型，打印或 RPC 模式则通过 `--model` 指定。
 - Bash 工具优先使用 Git for Windows 的 bash，找不到时退回 PowerShell，所以目标机器不强制安装 Git。
 - 用 CI 的 `windows-latest` 干净镜像代替"另一台机器"做验证，不搭虚拟机。
 - `v*` tag 的构建通过后，GitHub Actions 发布仅含 `ode.exe` 的 `ode-<tag>-windows-x64.zip`。

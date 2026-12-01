@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(cxxode VERSION 0.3.7 LANGUAGES CXX)
+project(cxxode VERSION 0.3.8 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,7 +55,8 @@ add_library(ode_tools STATIC
     src/tools/files.cpp
     src/tools/edit_tools.cpp
     src/tools/search_tools.cpp
-    src/tools/bash_tool.cpp)
+    src/tools/bash_tool.cpp
+    src/tools/registry.cpp)
 add_library(ode_core STATIC
     src/core/version.cpp
     src/core/permission.cpp
@@ -74,9 +75,11 @@ add_library(ode_ext STATIC
     src/ext/agents.cpp)
 add_library(ode_app STATIC
     src/app/app.cpp
+    src/app/tool_registry.cpp
     src/app/format.cpp
     src/app/commands.cpp
     src/app/login.cpp
+    src/app/model.cpp
     src/app/interactive.cpp
     src/app/interactive_events.cpp
     src/app/interactive_input.cpp
@@ -124,6 +127,7 @@ if(BUILD_TESTING)
         tests/app/palette_test.cpp
         tests/provider/provider_test.cpp
         tests/tools/tools_test.cpp
+        tests/tools/registry_test.cpp
         tests/ui/ui_test.cpp
         tests/ext/agents_test.cpp
         tests/ext/skills_test.cpp

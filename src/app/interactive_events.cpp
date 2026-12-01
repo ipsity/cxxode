@@ -352,7 +352,7 @@ void interactive_ui::apply(ev_done& e) {
     responding_ = false;
     if (worker_.joinable()) worker_.join();
     const auto& r = e.result;
-    finish_setup_models();
+    finish_model_lookup();
     if (lua_key_) {
         const auto key = *lua_key_;
         lua_key_.reset();
@@ -381,6 +381,10 @@ void interactive_ui::apply(ev_done& e) {
         std::string joined;
         for (auto& s : leftover) joined += (joined.empty() ? "" : "\n") + s;
         editor_.set(joined);
+    } else if (!pending_messages_.empty() && r.stop != stop_reason::cancelled) {
+        auto next = std::move(pending_messages_.front());
+        pending_messages_.pop_front();
+        start_turn(std::move(next));
     }
 }
 

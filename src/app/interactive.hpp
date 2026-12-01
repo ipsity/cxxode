@@ -62,26 +62,27 @@ public:
 
 private:
     void handle(const ui::key& k, bool allow_lua = true);
-    void submit();
+    void submit(bool steering = false);
     void handle_login(const ui::key& k);
     void login_command(std::string_view arg);
     void logout_command(std::string_view arg);
-    bool switch_to_saved_provider(const std::string& name);
     void save_login();
     void show_login_methods();
     void show_login_providers();
     void show_custom_providers();
     void select_login_provider(const std::string& name, std::function<void()> on_back);
-    enum class setup_field { name, base_url, api_key, model };
+    enum class setup_field { name, base_url, api_key };
     void show_setup_field(setup_field field);
     void show_setup_protocols();
     void show_setup_auth();
     void handle_provider_setup(const ui::key& k);
     void submit_setup_field();
-    void fetch_setup_models();
-    void finish_setup_models();
-    void show_setup_models();
     void confirm_provider_setup();
+    void model_command(std::string_view arg);
+    void show_model_providers();
+    void fetch_provider_models(const std::string& name, std::optional<std::size_t> number = std::nullopt);
+    void finish_model_lookup();
+    void select_model(const std::string& name, const std::string& model, std::size_t context_window = 0);
     void start_turn(std::string text, std::vector<std::string> allowed_tools = {});
     void start_job(std::function<turn_result(agent_events&, cancel_token&)> job, bool compact, bool needs_provider = true);
     void drain();
@@ -158,9 +159,7 @@ private:
         provider_entry entry;
         std::optional<setup_field> field;
         ui::editor input;
-        model_list available;
         std::string error;
-        bool fetching = false;
     };
     std::optional<provider_setup> setup_;
     std::optional<ui::key> lua_key_;
@@ -175,8 +174,15 @@ private:
     std::mutex mutex_;
     std::deque<ui_event> queue_;
     std::vector<std::string> steering_;  // guarded by mutex_
+    std::deque<std::string> pending_messages_;  // UI thread; FIFO messages waiting for the next turn
     std::thread worker_;
-    std::optional<model_list> setup_models_result_;  // Read by the UI after joining the worker.
+    struct model_lookup {
+        std::string provider;
+        std::optional<std::size_t> number;
+        model_list result;  // Read by the UI after joining the worker.
+        bool return_to_providers;
+    };
+    std::optional<model_lookup> model_lookup_;
     cancel_token cancel_;
 
     bool busy_ = false;

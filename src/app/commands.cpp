@@ -3,11 +3,9 @@
 #include "ext/commands.hpp"
 #include "ext/discovery.hpp"
 #include "ext/lua/host.hpp"
-#include "provider/models.hpp"
 #include "ui/theme.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <iostream>
 
 namespace ode {
@@ -35,8 +33,9 @@ constexpr const char* help_text =
     "- `←` / `→` 字符移动\n"
     "\n"
     "**输入与提交**\n"
-    "- `Enter` 发送；模型工作时发送的内容会插进下一步\n"
-    "- `Shift+Enter` 或行尾 `\\` 换行\n"
+    "- `Enter` sends now, or queues the message while the model is working\n"
+    "- `Ctrl+Enter` steers the current turn; with an empty draft, it releases the next queued message\n"
+    "- `Shift+Enter` or a trailing `\\` inserts a newline\n"
     "- `Tab` 接受补全建议\n"
     "\n"
     "**控制**\n"
@@ -59,7 +58,8 @@ constexpr const char* help_text =
     "\n"
     "**命令**\n"
     "- `/help` 显示此帮助  `/keys` 同 /help\n"
-    "- `/compact [重点]` 压缩上下文  `/model [名称]` 切换模型\n"
+    "- `/compact [重点]` 压缩上下文  `/model` 选择服务商和模型\n"
+    "- `/model [服务商] <模型 ID>` 直接指定模型\n"
     "- `/mode [档位]` 切换权限档  `/theme` 切换主题\n"
     "- `/resume [序号]` 恢复会话  `/undo` 撤销上一轮改动\n"
     "- `/reload` 重新加载 Lua 扩展\n"
@@ -246,60 +246,7 @@ bool interactive_ui::command(const std::string& line) {
         for (const auto& path : restored) note("已恢复 " + path);
         for (const auto& path : failed) note("恢复失败 " + path + "；备份已保留，可重试", tone::error);
     } else if (name == "/model") {
-        if (arg.empty() || arg.find_first_not_of("0123456789") == std::string::npos) {
-            auto available = app_.credential_error ? model_list{{}, *app_.credential_error} : list_models(app_.provider_cfg);
-            auto& models = available.models;
-            if (!available.error.empty()) {
-                note(available.error, tone::error);
-                for (const auto& id : {core.model, resolve_model_alias(configured_model(app_.config, app_.config.provider))}) {
-                    if (id.empty() || std::ranges::find(models, id, &model_info::id) != models.end()) continue;
-                    models.push_back({id, id, "配置中的模型", known_model_context_window(app_.provider_cfg, id)});
-                }
-            }
-            const auto select_model = [this](const model_info& model) {
-                app_.set_model(model.id, model.context_window);
-                app_.config.model_overrides[app_.config.provider] = app_.core->model;
-                if (!save_model_selection(app_.config.provider, app_.core->model, app_.config.user_settings_path)) {
-                    note("模型已切换，但无法保存到下次启动", tone::error);
-                }
-                note("✓ Switched to model: " + app_.core->model);
-            };
-            if (!arg.empty()) {
-                std::size_t num = 0;
-                const auto parsed = std::from_chars(arg.data(), arg.data() + arg.size(), num);
-                if (parsed.ec == std::errc{} && num > 0 && num <= models.size()) select_model(models[num - 1]);
-                else note("模型编号无效，也可用 /model <模型 ID>", tone::error);
-            } else if (models.empty()) {
-                note("可用 /model <模型 ID> 手动指定模型", tone::dim);
-            } else {
-                std::vector<std::string> items;
-                std::vector<std::string> details;
-                std::size_t current_index = 0;
-                for (std::size_t i = 0; i < models.size(); ++i) {
-                    const auto& model = models[i];
-                    items.push_back(model.id);
-                    auto detail = model.description;
-                    if (model.context_window > 0) {
-                        if (!detail.empty()) detail += " ";
-                        detail += "(" + (model.context_window >= 1000000
-                            ? std::to_string(model.context_window / 1000000) + "M"
-                            : std::to_string(model.context_window / 1000) + "k") + ")";
-                    }
-                    if (model.id == core.model) current_index = i;
-                    details.push_back(std::move(detail));
-                }
-                selection_ = {std::move(items), std::move(details), current_index,
-                              "Select a model from " + app_.config.provider + ":",
-                              [models = std::move(models), select_model](std::size_t index) { select_model(models[index]); }, {}};
-            }
-        } else {
-            app_.set_model(arg);
-            app_.config.model_overrides[app_.config.provider] = app_.core->model;
-            if (!save_model_selection(app_.config.provider, app_.core->model, app_.config.user_settings_path)) {
-                note("模型已切换，但无法保存到下次启动", tone::error);
-            }
-            note("✓ Switched to model: " + core.model);
-        }
+        model_command(arg);
     } else if (name == "/mode") {
         if (auto m = parse_mode(arg)) set_permission_mode(*m);
         else if (arg.empty()) set_permission_mode(next_mode(app_.permissions.mode()));
@@ -414,23 +361,13 @@ void interactive_ui::login_command(std::string_view arg) {
     if (entry->second.base_url.empty()) {
         note("请在用户 .ode/settings.json 配置 " + name + " 的 base_url", tone::error);
     } else if (entry->second.auth == credential_mode::none) {
-        switch_to_saved_provider(name);
+        note(name + " 无需登录", tone::dim);
     } else if (!key.empty()) {
         login_ = login_state{name, key};
         save_login();
     } else {
         login_ = login_state{name, {}};
     }
-}
-
-bool interactive_ui::switch_to_saved_provider(const std::string& name) {
-    const bool switching = name != app_.config.provider;
-    if (app_.use_provider(name)) return false;
-    if (!save_provider_selection(name, app_.config.user_settings_path)) {
-        note("provider 已切换，但无法保存默认选择", tone::error);
-    }
-    note((switching ? "已切换到 " : "当前 provider：") + name + "，模型：" + app_.core->model, tone::accent);
-    return true;
 }
 
 void interactive_ui::save_login() {
@@ -446,16 +383,9 @@ void interactive_ui::save_login() {
     const auto name = std::move(login_->provider);
     login_.reset();
 
-    const bool switching = name != app_.config.provider;
-    if (auto error = app_.use_provider(name)) {
-        note("密钥已保存，但切换 provider 失败：" + *error, tone::error);
-        return;
-    }
-    if (!save_provider_selection(name, app_.config.user_settings_path)) {
-        note("密钥已保存并已切换，但无法保存默认 provider", tone::error);
-        return;
-    }
-    note((switching ? "已切换到 " : "已更新当前 provider ") + name + "，模型：" + app_.core->model, tone::accent);
+    if (name == app_.config.provider) app_.refresh_credentials();
+    note("已保存 " + name + " 的 API 密钥", tone::accent);
+    if (name != app_.config.provider) note("使用 /model 选择 " + name + " 的模型");
 }
 
 void interactive_ui::logout_command(std::string_view arg) {

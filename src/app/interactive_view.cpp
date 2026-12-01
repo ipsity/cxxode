@@ -31,7 +31,7 @@ const std::pair<const char*, const char*> builtin_commands[] = {
     {"/goal", "设置工作目标"},
     {"/compact", "压缩上下文"},
     {"/reload", "重新加载 Lua 扩展"},
-    {"/model", "查看或切换模型"},
+    {"/model", "选择服务商和模型"},
     {"/theme", "切换主题配色"},
     {"/mode", "切换权限档"},
     {"/resume", "恢复会话"},
@@ -199,7 +199,7 @@ std::vector<std::string> interactive_ui::palette_rows(int columns, std::size_t c
 std::string interactive_ui::status_line(int columns) const {
     const auto mode = app_.core ? app_.permissions.mode() : permission_mode::normal;
     std::string right = std::string(mode_name(mode)) + " · " + app_.provider_cfg.name;
-    right += app_.credential_error ? " / 未登录" : " / " + app_.core->model;
+    right += app_.credential_error ? " / 未登录" : app_.core->model.empty() ? " / 未选择模型" : " / " + app_.core->model;
     if (!app_.credential_error && usage_.context) {
         right += " · " + short_count(usage_.context) + "/" + short_count(app_.core->context_window);
         // Add cost display
@@ -302,16 +302,27 @@ std::vector<std::string> interactive_ui::activity_rows() const {
     } else if (!busy_ && !ask_ && !request_summary_.empty()) {
         rows.push_back(" " + paint(tone::dim, request_summary_));
     }
+    if (!pending_messages_.empty()) {
+        const auto count = pending_messages_.size();
+        rows.push_back(" " + paint(tone::accent_bold, "[QUEUED " + std::to_string(count) + "]") +
+                       paint(tone::dim, " waiting for the current turn"));
+        const auto preview_count = std::min<std::size_t>(3, count);
+        for (std::size_t i = 0; i < preview_count; ++i) {
+            rows.push_back("   " + paint(tone::accent, std::to_string(i + 1) + ". ") +
+                           text::keep_head(ui::one_line(pending_messages_[i]), std::max(1, columns - 7)));
+        }
+        if (count > preview_count) rows.push_back("   " + paint(tone::dim, "+" + std::to_string(count - preview_count) + " more queued"));
+    }
     return rows;
 }
 
 std::vector<std::string> interactive_ui::footer_rows(int& cursor_row, int& cursor_col) {
     const int columns = std::max(1, size_.columns - 1);
     std::vector<std::string> rows;
-    if (setup_ && setup_->fetching) {
+    if (model_lookup_) {
         cursor_row = -1;
         cursor_col = 0;
-        return {" " + paint(tone::accent_bold, "正在获取模型列表"),
+        return {" " + paint(tone::accent_bold, "正在获取模型列表 · " + ui::one_line(model_lookup_->provider)),
                 " " + paint(tone::dim, "Esc 返回  Ctrl+C 取消")};
     }
     if (setup_ && setup_->field) {
@@ -321,16 +332,8 @@ std::vector<std::string> interactive_ui::footer_rows(int& cursor_row, int& curso
             case setup_field::name: title = "输入服务商 ID（例如 my-gateway）"; break;
             case setup_field::base_url: title = "输入 Base URL（例如 https://example.com/api/v1）"; break;
             case setup_field::api_key: title = "输入 API Key"; break;
-            case setup_field::model: title = "输入默认模型 ID"; break;
         }
         rows.push_back(" " + paint(tone::accent_bold, title));
-        if (secret) {
-            const auto& entry = setup_->entry;
-            provider_config connection;
-            connection.kind = entry.kind;
-            connection.base_url = entry.base_url;
-            rows.push_back(" " + paint(tone::dim, "获取模型 " + models_url(connection)));
-        }
         const auto& input = setup_->input;
         const auto shown = secret ? std::string(input.text().size(), '*') : ui::one_line(input.text());
         const int view_width = std::max(1, columns - 3);
@@ -381,6 +384,9 @@ std::vector<std::string> interactive_ui::footer_rows(int& cursor_row, int& curso
         return rows;
     }
 
+    if (busy_) {
+        rows.push_back(" " + paint(tone::dim, "Enter queue  ·  Ctrl+Enter steer (empty draft: release next queued)"));
+    }
     const bool show_borders = size_.rows >= (ask_ ? 7 : 5);
     const bool show_status = show_borders || (!ask_ && size_.rows >= 3);
     const int chrome = (show_borders ? 2 : 0) + (show_status ? 1 : 0);

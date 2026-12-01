@@ -35,9 +35,9 @@ terminal::terminal() : native_(std::make_unique<native>()) {
         throw std::runtime_error("The interactive UI needs a console. Use ode -p \"...\" for scripts.");
     }
     n.original_cp = GetConsoleOutputCP();
-    // Raw key events: Ctrl+C arrives as a key, and modifiers on Tab and Enter stay visible.
-    const DWORD input = (n.original_in | ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT) &
-        ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE |
+    // Keep console Quick Edit enabled so click-drag selects terminal text for copying.
+    const DWORD input = (n.original_in | ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT | ENABLE_QUICK_EDIT_MODE) &
+        ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_MOUSE_INPUT |
           ENABLE_VIRTUAL_TERMINAL_INPUT);
     const DWORD output = n.original_out | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
     SetConsoleMode(n.in, input);
@@ -136,7 +136,8 @@ std::optional<std::vector<key>> terminal::read(int wait_ms) {
                         });
                     }
                 }
-                out.kind = shift || alt || ctrl || more ? key_kind::newline : key_kind::enter;
+                out.kind = ctrl && !shift && !alt ? key_kind::ctrl_enter
+                    : shift || alt || ctrl || more ? key_kind::newline : key_kind::enter;
                 break;
             }
             case VK_BACK: out.kind = key_kind::backspace; break;

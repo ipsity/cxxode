@@ -72,10 +72,12 @@ void interactive_ui::show_custom_providers() {
 }
 
 void interactive_ui::select_login_provider(const std::string& name, std::function<void()> on_back) {
-    if (switch_to_saved_provider(name)) return;
     const auto& entry = app_.config.providers.at(name);
     if (entry.base_url.empty()) {
         note("请在用户 .ode/settings.json 配置 " + name + " 的 base_url", ui::tone::error);
+        on_back();
+    } else if (entry.auth == credential_mode::none) {
+        note(name + " 无需登录");
         on_back();
     } else {
         login_ = login_state{name, {}, std::move(on_back)};
@@ -90,7 +92,6 @@ void interactive_ui::show_setup_field(setup_field field) {
         case setup_field::name: setup_->input.set(entry.name); break;
         case setup_field::base_url: setup_->input.set(entry.base_url); break;
         case setup_field::api_key: setup_->input.set(entry.api_key); break;
-        case setup_field::model: setup_->input.set(entry.default_model); break;
     }
 }
 
@@ -124,12 +125,7 @@ void interactive_ui::show_setup_auth() {
 void interactive_ui::handle_provider_setup(const ui::key& k) {
     using ui::key_kind;
     if (k.kind == key_kind::ctrl && k.letter == 'c') {
-        if (setup_->fetching) cancel();
         setup_.reset();
-        return;
-    }
-    if (setup_->fetching) {
-        if (k.kind == key_kind::escape) cancel();
         return;
     }
 
@@ -144,7 +140,6 @@ void interactive_ui::handle_provider_setup(const ui::key& k) {
                     if (setup_->entry.kind == protocol::anthropic) show_setup_auth();
                     else show_setup_field(setup_field::base_url);
                     break;
-                case setup_field::model: show_setup_models(); break;
             }
             break;
         case key_kind::enter: submit_setup_field(); break;
@@ -191,69 +186,10 @@ void interactive_ui::submit_setup_field() {
             } else {
                 entry.api_key = std::move(value);
                 setup_->input.clear();
-                fetch_setup_models();
-            }
-            break;
-        case setup_field::model:
-            if (value.empty() || std::ranges::any_of(value, [](unsigned char c) { return c <= ' ' || c == 127; })) {
-                setup_->error = "请输入服务商提供的模型 ID";
-            } else {
-                entry.default_model = std::move(value);
                 confirm_provider_setup();
             }
             break;
     }
-}
-
-void interactive_ui::fetch_setup_models() {
-    setup_->field.reset();
-    setup_->fetching = true;
-    const auto& entry = setup_->entry;
-    provider_config connection{entry.name, entry.kind, entry.base_url, entry.api_key,
-                               entry.auth == credential_mode::bearer, {}};
-    start_job([this, connection = std::move(connection)](agent_events&, cancel_token& cancel) {
-        setup_models_result_ = list_models(connection, &cancel);
-        return cancel.cancelled() ? turn_result{stop_reason::cancelled, {}} : turn_result{};
-    }, false, false);
-}
-
-void interactive_ui::finish_setup_models() {
-    auto result = std::exchange(setup_models_result_, std::nullopt);
-    if (!setup_ || !setup_->fetching) return;
-    setup_->fetching = false;
-    if (cancel_.cancelled()) {
-        show_setup_field(setup_field::api_key);
-    } else {
-        setup_->available = std::move(result).value_or(model_list{{}, "无法获取模型列表"});
-        show_setup_models();
-    }
-}
-
-void interactive_ui::show_setup_models() {
-    setup_->field.reset();
-    const auto& available = setup_->available;
-    selection_state menu;
-    menu.title = available.error.empty() ? "选择默认模型" : available.error;
-    if (!available.models.empty()) menu.search.emplace();
-    for (const auto& model : available.models) {
-        menu.items.push_back(model.id);
-        menu.details.push_back(model.name == model.id ? std::string{} : model.name);
-    }
-    menu.items.emplace_back("手动输入模型 ID");
-    menu.items.emplace_back("修改连接并重试");
-    menu.on_select = [this](std::size_t index) {
-        const auto& models = setup_->available.models;
-        if (index == models.size()) {
-            show_setup_field(setup_field::model);
-        } else if (index > models.size()) {
-            show_setup_field(setup_field::base_url);
-        } else {
-            setup_->entry.default_model = models[index].id;
-            confirm_provider_setup();
-        }
-    };
-    menu.on_cancel = [this] { show_setup_field(setup_field::api_key); };
-    selection_ = std::move(menu);
 }
 
 void interactive_ui::confirm_provider_setup() {
@@ -261,23 +197,18 @@ void interactive_ui::confirm_provider_setup() {
     const auto& entry = setup_->entry;
     note("服务商 " + entry.name + " · " + std::string(protocol_name(entry.kind)));
     note("Base URL " + entry.base_url);
-    note("默认模型 " + entry.default_model);
-    selection_ = {{"保存并切换"}, {}, 0, "确认第三方服务商",
+    selection_ = {{"保存服务商"}, {}, 0, "确认第三方服务商",
                   [this](std::size_t) {
                       const auto name = setup_->entry.name;
                       if (!save_new_provider(app_.config, setup_->entry)) {
                           note("无法保存服务商，请检查用户设置文件和服务商 ID", ui::tone::error);
-                          show_setup_models();
+                          confirm_provider_setup();
                           return;
                       }
                       setup_.reset();
-                      if (const auto error = app_.use_provider(name)) {
-                          note(*error, ui::tone::error);
-                          return;
-                      }
-                      note("已切换到 " + name + "，模型 " + app_.core->model, ui::tone::accent);
+                      note("已保存服务商 " + name + "，使用 /model 选择模型", ui::tone::accent);
                   },
-                  [this] { show_setup_models(); }};
+                  [this] { show_setup_field(setup_field::api_key); }};
 }
 
 } // namespace ode

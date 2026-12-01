@@ -6,24 +6,21 @@
 
 namespace ode {
 
-std::optional<std::string> app::use_provider(const std::string& name) {
+std::optional<std::string> app::select_model(const std::string& name, const std::string& model,
+                                             std::size_t context_window) {
     provider_config resolved;
-    if (auto error = resolve_provider(config, name, resolved)) {
-        if (name == config.provider) credential_error = *error;
-        return error;
-    }
-    const bool changed = name != config.provider;
+    if (auto error = resolve_provider(config, name, resolved)) return error;
     config.provider = name;
     // The main agent and Task tools share the client, which reads this config on each request.
     provider_cfg = std::move(resolved);
-    if (!model_provider) model_provider = make_provider(provider_cfg);
     credential_error.reset();
-    if (changed && core) set_model(configured_model(config, name));
+    set_model(model, context_window);
+    config.model_overrides[config.provider] = core->model;
     return std::nullopt;
 }
 
 void app::refresh_credentials() {
-    (void)use_provider(config.provider);
+    credential_error = resolve_provider(config, config.provider, provider_cfg);
 }
 
 bool app::open_session(const std::optional<fs::path>& resume) {

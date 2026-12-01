@@ -143,8 +143,8 @@ agent_events interactive_ui::make_events() {
 }
 
 void interactive_ui::start_job(std::function<turn_result(agent_events&, cancel_token&)> job, bool compact, bool needs_provider) {
-    if (needs_provider && app_.credential_error) {
-        note(*app_.credential_error, ui::tone::error);
+    if (needs_provider && (app_.credential_error || app_.core->model.empty())) {
+        note(app_.credential_error.value_or("尚未选择模型，请使用 /model 选择服务商和模型"), ui::tone::error);
         return;
     }
     if (worker_.joinable()) worker_.join();

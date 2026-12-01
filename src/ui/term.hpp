@@ -9,7 +9,7 @@
 namespace ode::ui {
 
 enum class key_kind {
-    character, enter, newline, backspace, del, left, right, up, down, home, end,
+    character, enter, ctrl_enter, newline, backspace, del, left, right, up, down, home, end,
     page_up, page_down, scroll, tab, shift_tab, escape, ctrl, word_left, word_right, function_key,
 };
 

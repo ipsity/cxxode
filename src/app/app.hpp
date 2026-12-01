@@ -60,7 +60,8 @@ struct app {
     // Opens a new session file, or appends to `resume` after loading it.
     bool open_session(const std::optional<fs::path>& resume);
     void set_model(const std::string& requested, std::size_t context_window = 0);
-    std::optional<std::string> use_provider(const std::string& name);
+    std::optional<std::string> select_model(const std::string& name, const std::string& model,
+                                            std::size_t context_window = 0);
     void refresh_credentials();
 };
 
