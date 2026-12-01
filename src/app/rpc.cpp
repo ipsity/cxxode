@@ -6,6 +6,21 @@
 #include <sstream>
 
 namespace ode {
+namespace {
+
+const char* stop_name(stop_reason stop) {
+    switch (stop) {
+        case stop_reason::end_turn: return "end_turn";
+        case stop_reason::tool_use: return "tool_use";
+        case stop_reason::max_tokens: return "max_tokens";
+        case stop_reason::cancelled: return "cancelled";
+        case stop_reason::error: return "error";
+        case stop_reason::refusal: return "refusal";
+    }
+    return "unknown";
+}
+
+} // namespace
 
 void rpc_server::run() {
     std::string line;
@@ -60,14 +75,27 @@ void rpc_server::handle_request(const json& req) {
         events.tool_started = [this, id](const tool& t, const json& input) {
             send_event(id, "tool_started", {{"tool", t.name}, {"input", input}});
         };
+        events.tool_progress = [this, id](std::string_view text) {
+            send_event(id, "tool_progress", {{"text", text}});
+        };
         events.tool_finished = [this, id](const tool& t, const json& input, const tool_output& out) {
-            send_event(id, "tool_finished", {
-                {"tool", t.name},
-                {"input", input},
-                {"output", out.text},
-                {"is_error", out.is_error},
-                {"elapsed_ms", out.elapsed ? json(out.elapsed->count()) : json(nullptr)}
-            });
+            // Nested compatibility tools do not have a model-issued call ID.
+            send_event(id, "tool_finished", {{"tool", t.name}, {"input", input}, {"output", out.text},
+                {"status", tool_status_name(classify_tool_result(out))}, {"is_error", out.is_error},
+                {"call_id", nullptr}, {"archive_ref", nullptr}, {"raw_bytes", out.raw_bytes.value_or(out.text.size())},
+                {"summary", out.summary}, {"detail", out.detail},
+                {"elapsed_ms", out.elapsed ? json(out.elapsed->count()) : json(nullptr)}});
+        };
+        events.tool_completed = [this, id](const tool_execution_record& record) {
+            auto data = to_json(record);
+            data["output"] = std::move(data["raw_text"]);
+            data.erase("raw_text");
+            data["is_error"] = record.failed();
+            if (!data.contains("archive_ref")) data["archive_ref"] = nullptr;
+            send_event(id, "tool_finished", data);
+        };
+        events.compacted = [this, id] {
+            send_event(id, "compacted", {{"context_tokens", core.context_tokens}});
         };
         events.usage_updated = [this, id](const usage& u) {
             send_event(id, "usage", {
@@ -96,20 +124,10 @@ void rpc_server::handle_request(const json& req) {
             return answer::no;
         };
 
-        const auto result = core.run(prompt, events, cancel);
-        send_event(id, "done", {
-            {"stop", [&] {
-                switch (result.stop) {
-                    case stop_reason::end_turn: return "end_turn";
-                    case stop_reason::max_tokens: return "max_tokens";
-                    case stop_reason::cancelled: return "cancelled";
-                    case stop_reason::error: return "error";
-                    case stop_reason::refusal: return "refusal";
-                    default: return "unknown";
-                }
-            }()},
-            {"error", result.error}
-        });
+        events.turn_finished = [this, id](const turn_result& result) {
+            send_event(id, "done", {{"stop", stop_name(result.stop)}, {"error", result.error}, {"context_tokens", core.context_tokens}});
+        };
+        core.run(prompt, events, cancel);
 
     } else if (method == "interrupt") {
         cancel.cancel();
@@ -121,8 +139,9 @@ void rpc_server::handle_request(const json& req) {
         send_event(id, "undo", {{"restored", restored}, {"failed", failed}});
 
     } else if (method == "compact") {
-        const auto result = core.compact(events, cancel);
-        send_event(id, "done", {{"stop", result.stop == stop_reason::end_turn ? "end_turn" : "error"}});
+        const auto result = core.compact(events, cancel, params.value("focus", ""));
+        send_event(id, "done", {{"stop", stop_name(result.stop)}, {"error", result.error},
+                                {"compacted", result.compacted}, {"context_tokens", core.context_tokens}});
 
     } else {
         send_error(id, "Unknown method: " + method);
@@ -135,7 +154,7 @@ void rpc_server::send_event(int id, std::string_view event, const json& data) {
         {"event", event},
         {"data", data}
     };
-    std::cout << msg.dump() << "\n" << std::flush;
+    std::cout << msg.dump(-1, ' ', false, json::error_handler_t::replace) << "\n" << std::flush;
 }
 
 void rpc_server::send_error(int id, std::string_view message) {

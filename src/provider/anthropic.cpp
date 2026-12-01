@@ -96,11 +96,13 @@ public:
         } else if (type == "message_stop") {
             stopped_ = true;
         } else if (type == "error") {
+            reply_.context_overflow = is_context_overflow(data);
             reply_.error = data["error"].value("message", data.dump());
         }
     }
 
     model_reply finish() override {
+        reply_.output_limited = stop_ == "max_tokens";
         reply_.complete = stopped_ && !broken_ && reply_.error.empty();
         if (!reply_.complete) {
             reply_.stop = stop_reason::error;

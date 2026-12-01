@@ -44,6 +44,8 @@ struct model_reply {
     // Tool calls from an incomplete reply are never dispatched.
     bool complete = false;
     std::optional<provider_timing> timing{};
+    bool context_overflow = false;
+    bool output_limited = false;  // can be true even when truncated tool arguments make the reply incomplete
 };
 
 struct stream_events {

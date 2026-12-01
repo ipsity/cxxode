@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/compaction.hpp"
 #include "core/permission.hpp"
 #include "core/session.hpp"
 #include "provider/provider.hpp"
@@ -22,6 +23,8 @@ struct request_timing {
     std::optional<provider_timing> provider;
 };
 
+struct turn_result;
+
 // Callbacks from parallel tools are serialized. ask() blocks until the user decides.
 struct agent_events {
     std::function<void()> request_started;
@@ -33,6 +36,8 @@ struct agent_events {
     std::function<void(const tool&, const json& input)> tool_started;
     std::function<void(std::string_view)> tool_progress;
     std::function<void(const tool&, const json& input, const tool_output&)> tool_finished;
+    std::function<void(const tool_execution_record&)> tool_completed; // declared calls, in session order
+    std::function<void(const turn_result&)> turn_finished;
     std::function<answer(const tool&, const json& input)> ask;
     std::function<void(const usage&)> usage_updated;
     std::function<void()> compacted;
@@ -43,6 +48,7 @@ struct agent_events {
 struct turn_result {
     stop_reason stop = stop_reason::end_turn;
     std::string error;
+    bool compacted = false;
 };
 
 struct turn_options {
@@ -79,10 +85,16 @@ public:
     std::vector<message> messages;
     session_log* log = nullptr;
     usage total;                  // summed over every request
-    std::size_t context_tokens = 0;  // size of the latest request and reply
+    std::size_t context_tokens = 0;
+    context_policy context_settings;
+    compaction_hooks compaction_callbacks;
+
+    void restore_session(loaded_session state);
+    context_projection projection() const;
+    void refresh_context_size();
+    const auto& checkpoints() const { return checkpoints_; }
 
     turn_result run(std::string user_text, agent_events& events, cancel_token& cancel, turn_options options = {});
-    // Replaces history with a model-written summary.
     turn_result compact(agent_events& events, cancel_token& cancel, std::string_view focus = {});
     // Restores files changed by the most recent turn that changed files.
     std::vector<std::string> undo(std::vector<std::string>* failed = nullptr);
@@ -95,6 +107,11 @@ public:
 
 private:
     model_request request() const;
+    std::size_t budget_input(std::size_t estimated) const;
+    turn_result run_turn(std::string user_text, agent_events& events, cancel_token& cancel, turn_options options);
+    turn_result compact_history(agent_events& events, cancel_token& cancel, std::string_view focus, std::size_t protected_from,
+                                std::size_t target = 0, std::size_t upcoming = 0);
+    void commit_tool(const block& call, tool_output out, message& results, agent_events& events);
     model_reply send(const model_request& request, stream_events stream, agent_events& events,
                      cancel_token& cancel, std::chrono::steady_clock::time_point build_started, bool compact = false);
     void append(message m);
@@ -107,7 +124,7 @@ private:
                         std::map<fs::path, file_stamp>& seen, std::span<const std::string> allowed_tools);
     tool_output run_tool(const tool& t, const json& input, agent_events& events, cancel_token& cancel,
                          turn_backup* backup, std::map<fs::path, file_stamp>& seen,
-                         std::span<const std::string> allowed_tools);
+                         std::span<const std::string> allowed_tools, bool notify_legacy = true);
     tool_context make_context(tool_access access, agent_events& events, cancel_token& cancel,
                               turn_backup* backup, std::map<fs::path, file_stamp>& seen,
                               std::span<const std::string> allowed_tools);
@@ -121,6 +138,10 @@ private:
     std::map<fs::path, file_stamp> seen_;
     std::string pending_note_;
     agent_hooks hooks_;
+    tool_executions executions_;
+    std::vector<compaction_checkpoint> checkpoints_;
+    std::optional<std::pair<std::size_t, std::size_t>> usage_baseline_; // actual vs estimated, same request + reply
+    bool prefer_receipts_ = false;
 };
 
 std::string build_system_prompt(const fs::path& root, std::string_view shell,

@@ -1,5 +1,6 @@
 #include "core/agent.hpp"
 
+#include <algorithm>
 #include <future>
 #include <mutex>
 
@@ -38,9 +39,33 @@ model_request agent::request() const {
     model_request r;
     r.model = model;
     r.system = system;
-    r.messages = messages;
+    r.messages = projection().messages;
+    r.max_tokens = std::clamp<std::size_t>(context_window / 8, 1, 16384);
     for (const auto& t : tools_) r.tools.push_back({t.name, t.description, t.schema});
     return r;
+}
+
+context_projection agent::projection() const {
+    return project_context(messages, executions_, checkpoints_, context_settings, prefer_receipts_);
+}
+
+void agent::restore_session(loaded_session state) {
+    messages = std::move(state.messages);
+    executions_ = std::move(state.executions);
+    checkpoints_ = std::move(state.checkpoints);
+    prefer_receipts_ = state.prefer_receipts;
+    refresh_context_size();
+}
+
+void agent::refresh_context_size() {
+    usage_baseline_.reset();
+    context_tokens = estimate_input_tokens(request());
+}
+
+std::size_t agent::budget_input(std::size_t estimated) const {
+    if (!usage_baseline_) return estimated;
+    const auto [actual, baseline] = *usage_baseline_;
+    return estimated >= baseline ? actual + (estimated - baseline) : actual - std::min(actual, baseline - estimated);
 }
 
 model_reply agent::send(const model_request& request, stream_events stream, agent_events& events,
@@ -78,11 +103,20 @@ model_reply agent::send(const model_request& request, stream_events stream, agen
 }
 
 void agent::append(message m) {
-    if (log) log->append_message(m);
+    if (log) {
+        const bool has_results = std::ranges::any_of(m.blocks, [](const block& b) { return b.type == block::kind::tool_result; });
+        log->append_message(m, has_results);
+    }
     messages.push_back(std::move(m));
 }
 
 turn_result agent::run(std::string user_text, agent_events& events, cancel_token& cancel, turn_options options) {
+    auto result = run_turn(std::move(user_text), events, cancel, options);
+    if (events.turn_finished) events.turn_finished(result);
+    return result;
+}
+
+turn_result agent::run_turn(std::string user_text, agent_events& events, cancel_token& cancel, turn_options options) {
     std::string hook_context;
     if (hooks_.prompt) {
         auto v = hooks_.prompt(user_text, cancel);
@@ -90,31 +124,43 @@ turn_result agent::run(std::string user_text, agent_events& events, cancel_token
         if (!v.allow) return {stop_reason::error, v.message.empty() ? "Prompt blocked by hook" : v.message};
         hook_context = std::move(v.additional_context);
     }
+    const auto active_begin = messages.size();
     bool auto_compact_failed = false;
-    const auto compact_if_needed = [&] {
+    std::optional<std::size_t> attempted_at;
+    const auto compact_if_needed = [&](model_request& pending, std::size_t upcoming, bool force = false) {
         if (cancel.cancelled()) return false;
-        if (auto_compact_failed || auto_compact_ratio <= 0 || messages.size() <= 2 ||
-            static_cast<double>(context_tokens) <= static_cast<double>(context_window) * auto_compact_ratio) return true;
-        const auto result = compact(events, cancel);
+        context_tokens = budget_input(estimate_input_tokens(pending));
+        const auto budget = context_tokens + upcoming + pending.max_tokens + context_window / 20;
+        if (auto_compact_ratio <= 0 || (!force && (auto_compact_failed || attempted_at == messages.size() ||
+            static_cast<double>(budget) <= static_cast<double>(context_window) * auto_compact_ratio))) return true;
+        attempted_at = messages.size();
+        const auto checkpoints_before = checkpoints_.size();
+        const auto receipts_before = prefer_receipts_;
+        const auto target = force ? std::size_t{} : static_cast<std::size_t>(context_window * auto_compact_ratio);
+        const auto result = compact_history(events, cancel, {}, active_begin, target, upcoming);
         if (result.stop == stop_reason::cancelled || cancel.cancelled()) return false;
         if (result.stop == stop_reason::end_turn) {
-            if (events.compacted) events.compacted();
+            if (checkpoints_.size() != checkpoints_before || prefer_receipts_ != receipts_before) {
+                pending = request();
+                if (events.compacted) events.compacted();
+            }
         } else {
             auto_compact_failed = true;
             if (events.notice) events.notice("自动压缩失败，继续使用原上下文");
         }
         return true;
     };
-    // The new user message belongs verbatim in the first request of this turn.
-    if (!compact_if_needed()) return {stop_reason::cancelled, "Cancelled."};
 
     message user{message::role::user, {}};
-    if (!pending_note_.empty()) {
-        user.blocks.push_back(block::make_text(pending_note_));
-        pending_note_.clear();
-    }
+    if (!pending_note_.empty()) user.blocks.push_back(block::make_text(pending_note_));
     user.blocks.push_back(block::make_text(std::move(user_text)));
     if (!hook_context.empty()) user.blocks.push_back(block::make_text(std::move(hook_context)));
+    // Include the prompt in the budget without making it eligible for summarization.
+    {
+        auto initial = request();
+        if (!compact_if_needed(initial, estimate_tokens(user))) return {stop_reason::cancelled, "Cancelled."};
+    }
+    pending_note_.clear();
     append(std::move(user));
     turn_backup local_backup;
     auto& backup = options.shared_backup ? *options.shared_backup : local_backup;
@@ -123,13 +169,16 @@ turn_result agent::run(std::string user_text, agent_events& events, cancel_token
     };
     const auto finish = [&](turn_result r) {
         keep_backup();
+        context_tokens = budget_input(estimate_input_tokens(request()));
         return r;
     };
 
     bool stop_hook_active = false;
+    bool overflow_retried = false;
     for (int round = 0; round < max_rounds_without_user; ++round) {
-        // Between requests, tool results have already been appended for every call in the previous reply.
-        if (round != 0 && !compact_if_needed()) return finish({stop_reason::cancelled, "Cancelled."});
+        const auto build_started = std::chrono::steady_clock::now();
+        auto pending = request();
+        if (round != 0 && !compact_if_needed(pending, 0)) return finish({stop_reason::cancelled, "Cancelled."});
         if (events.request_started) events.request_started();
         stream_events stream;
         stream.text = events.text;
@@ -149,24 +198,43 @@ turn_result agent::run(std::string user_text, agent_events& events, cancel_token
         stream.thinking = [&events](std::string_view text, std::string_view sig) {
             if (events.thinking) events.thinking(text, sig);
         };
-        const auto build_started = std::chrono::steady_clock::now();
-        auto reply = send(request(), std::move(stream), events, cancel, build_started);
-        if (reply.tokens.input || reply.tokens.output) {
+        const auto estimated = estimate_input_tokens(pending);
+        auto reply = send(pending, std::move(stream), events, cancel, build_started);
+        if (reply.tokens.context()) {
             total.input += reply.tokens.input;
             total.output += reply.tokens.output;
             total.cache_read += reply.tokens.cache_read;
             total.cache_write += reply.tokens.cache_write;
+            if (reply.complete && (reply.tokens.input || reply.tokens.cache_read || reply.tokens.cache_write)) {
+                usage_baseline_ = {{reply.tokens.context(), estimated + estimate_tokens(reply.content)}};
+            }
             context_tokens = reply.tokens.context();
             if (events.usage_updated) events.usage_updated(reply.tokens);
         }
-        if (!reply.complete) {
-            // Keep what the user already saw, but never the tool calls of an incomplete reply.
+        if (reply.context_overflow && !overflow_retried && !cancel.cancelled() && reply.content.blocks.empty()) {
+            overflow_retried = true;
+            const auto before = checkpoints_.size();
+            const auto receipts_before = prefer_receipts_;
+            if (!compact_if_needed(pending, 0, true)) return finish({stop_reason::cancelled, "Cancelled."});
+            if (before != checkpoints_.size() || receipts_before != prefer_receipts_) continue;
+        }
+        if (!reply.complete || (reply.output_limited && !reply.content.tool_uses().empty())) {
+            // Keep what the user already saw, but never execute tool calls from a truncated reply.
             const auto shown = reply.content.plain_text();
             if (!shown.empty()) append(message{message::role::assistant, {block::make_text(shown + "\n[reply interrupted]")}});
-            keep_backup();
-            return {cancel.cancelled() ? stop_reason::cancelled : stop_reason::error, reply.error};
+            if (reply.output_limited && !cancel.cancelled()) {
+                pending = request();
+                if (!compact_if_needed(pending, 0, true)) return finish({stop_reason::cancelled, "Cancelled."});
+            }
+            if (cancel.cancelled() || reply.stop == stop_reason::cancelled) return finish({stop_reason::cancelled, reply.error});
+            if (reply.complete && reply.output_limited) return finish({stop_reason::max_tokens, stop_text(stop_reason::max_tokens)});
+            return finish({stop_reason::error, reply.error});
         }
         append(reply.content);
+        if (reply.stop == stop_reason::max_tokens || reply.output_limited) {
+            pending = request();
+            if (!compact_if_needed(pending, 0, true)) return finish({stop_reason::cancelled, "Cancelled."});
+        }
 
         std::vector<std::string> steering;
         take_steering(events, steering);
@@ -218,7 +286,7 @@ void agent::run_tools(const message& reply, agent_events& events, cancel_token& 
     std::size_t i = 0;
     while (i < calls.size()) {
         if (cancel.cancelled()) {
-            results.blocks.push_back(block::make_tool_result(calls[i]->id, "[Interrupted by the user]", true));
+            commit_tool(*calls[i], {"[Interrupted by the user]", true, {}, {}, {}, tool_result_status::cancelled}, results, events);
             ++i;
             continue;
         }
@@ -248,20 +316,35 @@ void agent::run_tools(const message& reply, agent_events& events, cancel_token& 
             take_steering(events, steering);
             if (!steering.empty()) {
                 for (; i < calls.size(); ++i) {
-                    results.blocks.push_back(block::make_tool_result(calls[i]->id,
-                        "Skipped because the user added instructions. Reconsider this call using the new instructions.", true));
+                    commit_tool(*calls[i], {"Skipped because the user added instructions. Reconsider this call using the new instructions.",
+                                           true, {}, {}, {}, tool_result_status::cancelled}, results, events);
                 }
                 break;
             }
         }
         if (end - i == 1) {
             auto out = run_one(*calls[i], events, cancel, backup, seen_, allowed_tools);
-            results.blocks.push_back(block::make_tool_result(calls[i]->id, std::move(out.text), out.is_error));
+            commit_tool(*calls[i], std::move(out), results, events);
         } else {
             run_tool_batch(std::span(calls).subspan(i, end - i), events, cancel, results, backup, allowed_tools, file_writes);
         }
         i = end;
     }
+}
+
+void agent::commit_tool(const block& call, tool_output out, message& results, agent_events& events) {
+    const auto* t = find_tool(call.name);
+    tool_execution_record record{call.id, call.name, call.input, classify_tool_result(out), std::move(out.text),
+                                 std::move(out.summary), std::move(out.detail), out.elapsed, 0, {}, 0,
+                                 t && t->access == tool_access::read, out.exit_code};
+    record.raw_bytes = out.raw_bytes.value_or(record.raw_text.size());
+    const auto assistant_index = messages.size() - 1;
+    if (log && !log->append_execution(assistant_index, record) && events.notice)
+        events.notice("Could not save tool execution to the session log.");
+    results.blocks.push_back(block::make_tool_result(call.id, record.raw_text, record.failed()));
+    auto id = record.call_id;
+    const auto [it, inserted] = executions_[assistant_index].try_emplace(std::move(id), std::move(record));
+    if (inserted && events.tool_completed) events.tool_completed(it->second);
 }
 
 void agent::run_tool_batch(std::span<const block* const> calls, agent_events& events, cancel_token& cancel,
@@ -278,6 +361,7 @@ void agent::run_tool_batch(std::span<const block* const> calls, agent_events& ev
     };
     if (events.tool_started) serial.tool_started = serialize(events.tool_started);
     if (events.tool_finished) serial.tool_finished = serialize(events.tool_finished);
+    if (events.tool_completed) serial.tool_completed = serialize(events.tool_completed);
     if (events.tool_progress) serial.tool_progress = serialize(events.tool_progress);
     if (events.notice) serial.notice = serialize(events.notice);
     if (events.ask) serial.ask = serialize(events.ask);
@@ -294,7 +378,7 @@ void agent::run_tool_batch(std::span<const block* const> calls, agent_events& ev
     pending.reserve(calls.size());
     for (std::size_t i = 0; i < calls.size(); ++i) {
         const auto run = [&, i] {
-            if (cancel.cancelled()) return tool_output{"[Interrupted by the user]", true, {}, {}};
+            if (cancel.cancelled()) return tool_output{"[Interrupted by the user]", true, {}, {}, {}, tool_result_status::cancelled};
             return run_one(*calls[i], serial, cancel, backups[i], stamps[i], allowed_tools);
         };
         // A deferred call still returns a result if the system cannot start another thread.
@@ -302,7 +386,7 @@ void agent::run_tool_batch(std::span<const block* const> calls, agent_events& ev
     }
     for (std::size_t i = 0; i < calls.size(); ++i) {
         auto out = pending[i].get();
-        results.blocks.push_back(block::make_tool_result(calls[i]->id, std::move(out.text), out.is_error));
+        commit_tool(*calls[i], std::move(out), results, serial);
         for (auto& [path, original] : backups[i].originals) backup.remember(path, std::move(original));
         for (const auto& [path, stamp] : stamps[i]) seen_[path] = stamp;
     }
@@ -312,23 +396,23 @@ tool_output agent::run_one(const block& call, agent_events& events, cancel_token
                            std::map<fs::path, file_stamp>& seen, std::span<const std::string> allowed_tools) {
     const auto* t = find_tool(call.name);
     if (!t) return {"Unknown tool: " + call.name, true, "未知工具", {}};
-    return run_tool(*t, call.input, events, cancel, &backup, seen, allowed_tools);
+    return run_tool(*t, call.input, events, cancel, &backup, seen, allowed_tools, !events.tool_completed);
 }
 
 tool_output agent::run_tool(const tool& t, const json& input, agent_events& events, cancel_token& cancel,
                             turn_backup* backup, std::map<fs::path, file_stamp>& seen,
-                            std::span<const std::string> allowed_tools) {
+                            std::span<const std::string> allowed_tools, bool notify_legacy) {
     if (auto error = tool_input_error(t, input); !error.empty()) return {std::move(error), true, "参数错误", {}};
     tool_output out;
-    const auto blocked = [&](std::string reason) {
-        tool_output denied{std::move(reason), true, "已拒绝", {}};
+    const auto blocked = [&](std::string reason, tool_result_status status = tool_result_status::error) {
+        tool_output denied{std::move(reason), true, "已拒绝", {}, {}, status};
         if (events.tool_started) events.tool_started(t, input);
-        if (events.tool_finished) events.tool_finished(t, input, denied);
+        if (notify_legacy && events.tool_finished) events.tool_finished(t, input, denied);
         return denied;
     };
     auto hook = hooks_.pre_tool ? hooks_.pre_tool(t, input, cancel) : hook_verdict{};
     if (events.notice && !hook.warning.empty()) events.notice(hook.warning);
-    if (cancel.cancelled()) return blocked("[Interrupted by the user]");
+    if (cancel.cancelled()) return blocked("[Interrupted by the user]", tool_result_status::cancelled);
     if (!hook.allow) return blocked(hook.message.empty() ? "Blocked by hook" : std::move(hook.message));
 
     auto permission = [&] {
@@ -358,6 +442,7 @@ tool_output agent::run_tool(const tool& t, const json& input, agent_events& even
         case verdict::allow: break;
     }
 
+    if (cancel.cancelled()) return blocked("[Interrupted by the user]", tool_result_status::cancelled);
     if (events.tool_started) events.tool_started(t, input);
     auto ctx = make_context(t.access, events, cancel, backup, seen, allowed_tools);
     const auto started = std::chrono::steady_clock::now();
@@ -368,7 +453,8 @@ tool_output agent::run_tool(const tool& t, const json& input, agent_events& even
     }
     out.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
 
-    if (events.tool_finished) events.tool_finished(t, input, out);
+    if (cancel.cancelled() && out.is_error && !out.status) out.status = tool_result_status::cancelled;
+    if (notify_legacy && events.tool_finished) events.tool_finished(t, input, out);
 
     if (hooks_.post_tool && !cancel.cancelled()) {
         const auto post = hooks_.post_tool(t, input, out, cancel);
@@ -386,7 +472,7 @@ tool_context agent::make_context(tool_access access, agent_events& events, cance
     return {root_, &cancel, access == tool_access::read ? nullptr : backup, &seen, events.tool_progress,
             events.ask, allowed_tools, [this, access, &events, &cancel, backup, &seen, allowed_tools]
             (std::string_view name, const json& input) -> tool_output {
-                if (cancel.cancelled()) return {"[Interrupted by the user]", true, "已取消", {}};
+                if (cancel.cancelled()) return {"[Interrupted by the user]", true, "已取消", {}, {}, tool_result_status::cancelled};
                 const auto builtin = find_tool(name);
                 if (!builtin) return {"Tool is unavailable: " + std::string(name), true, "不可用", {}};
                 if (builtin->access > access) return {"Operation exceeds the tool's declared access.", true, "已拒绝", {}};
@@ -411,6 +497,7 @@ tool_output agent::run_local(const std::function<tool_output(tool_context&)>& ac
 void agent::set_extensions(std::vector<tool> tools, agent_hooks hooks) {
     tools_ = std::move(tools);
     hooks_ = std::move(hooks);
+    refresh_context_size();
 }
 
 std::vector<std::string> agent::undo(std::vector<std::string>* failed) {
@@ -436,30 +523,58 @@ std::vector<std::string> agent::undo(std::vector<std::string>* failed) {
 }
 
 turn_result agent::compact(agent_events& events, cancel_token& cancel, std::string_view focus) {
-    if (messages.empty()) return {stop_reason::end_turn, {}};
+    return compact_history(events, cancel, focus, messages.size());
+}
+
+turn_result agent::compact_history(agent_events& events, cancel_token& cancel, std::string_view focus,
+                                  std::size_t protected_from, std::size_t target, std::size_t upcoming) {
+    if (cancel.cancelled()) return {stop_reason::cancelled, "Cancelled."};
     const auto build_started = std::chrono::steady_clock::now();
-    auto r = request();
-    r.tools.clear();
-    std::string ask = "Summarise this conversation so that work can continue without it. Keep: the user's goals and "
-                      "decisions, files read or changed and why, commands run and their outcomes, open problems and "
-                      "next steps. Be specific with paths and names. Write plain text, no preamble.";
-    if (!focus.empty()) ask += " Focus on: " + std::string(focus);
-    r.messages.push_back(message{message::role::user, {block::make_text(ask)}});
-    close_dangling_tool_calls(r.messages);
-    auto reply = send(r, {}, events, cancel, build_started, true);
-    if (cancel.cancelled() || reply.stop == stop_reason::cancelled) return {stop_reason::cancelled, "Cancelled."};
-    if (!reply.complete) return {stop_reason::error, reply.error};
-    const auto summary_text = reply.content.plain_text();
-    if (reply.stop != stop_reason::end_turn || summary_text.find_first_not_of(" \t\r\n") == std::string::npos) {
-        return {stop_reason::error, "The model did not return a complete summary."};
+    bool shrink_receipts = false;
+    const auto commit_receipts = [&]() -> turn_result {
+        if (log && !log->append({{"v", 2}, {"type", "meta"}, {"prefer_receipts", true}}))
+            return {stop_reason::error, "Could not save the context projection settings."};
+        prefer_receipts_ = true;
+        refresh_context_size();
+        return {stop_reason::end_turn, {}, true};
+    };
+    if (!prefer_receipts_) {
+        auto r = request();
+        const auto before = estimate_input_tokens(r);
+        r.messages = project_context(messages, executions_, checkpoints_, context_settings, true).messages;
+        const auto after = estimate_input_tokens(r);
+        shrink_receipts = after < before;
+        if (shrink_receipts && target && after + upcoming + r.max_tokens + context_window / 20 <= target)
+            return commit_receipts();
     }
-    message summary{message::role::user,
-                    {block::make_text("[Summary of the earlier conversation]\n" + summary_text)}};
-    if (log) log->append({{"v", 1}, {"type", "compact"}, {"message", to_json(summary)}});
-    messages = {summary, message{message::role::assistant, {block::make_text("Understood. I'll continue from the summary.")}}};
-    if (log) log->append_message(messages.back());
-    context_tokens = reply.tokens.output;
-    return {stop_reason::end_turn, {}};
+    const auto plan = prepare_compaction(messages, executions_, checkpoints_, context_settings, protected_from,
+                                         context_window, model, focus, prefer_receipts_);
+    if (!plan) return shrink_receipts ? commit_receipts() : turn_result{};
+    if (compaction_callbacks.before_compact && !compaction_callbacks.before_compact(*plan, cancel)) {
+        return cancel.cancelled() ? turn_result{stop_reason::cancelled, "Cancelled."}
+                                  : turn_result{stop_reason::error, "Compaction blocked by hook."};
+    }
+    if (cancel.cancelled()) return {stop_reason::cancelled, "Cancelled."};
+    auto reply = compaction_callbacks.summarize ? compaction_callbacks.summarize(*plan, cancel)
+                                              : send(plan->request, {}, events, cancel, build_started, true);
+    if (cancel.cancelled() || reply.stop == stop_reason::cancelled) return {stop_reason::cancelled, "Cancelled."};
+    total.input += reply.tokens.input;
+    total.output += reply.tokens.output;
+    total.cache_read += reply.tokens.cache_read;
+    total.cache_write += reply.tokens.cache_write;
+    auto checkpoint = finish_compaction(*plan, reply);
+    if (!checkpoint) return {stop_reason::error, reply.error.empty() ? "The summary was incomplete, invalid, or did not reduce context." : reply.error};
+    if (log && !log->append({{"v", 2}, {"type", "compaction"}, {"begin", checkpoint->begin},
+                            {"end", checkpoint->end}, {"message", to_json(checkpoint->summary)},
+                            {"prefer_receipts", prefer_receipts_ || shrink_receipts}})) {
+        return {stop_reason::error, "Could not save the compaction checkpoint."};
+    }
+    const auto position = std::ranges::lower_bound(checkpoints_, checkpoint->begin, {}, &compaction_checkpoint::begin);
+    const auto added = checkpoints_.insert(position, std::move(*checkpoint));
+    prefer_receipts_ = prefer_receipts_ || shrink_receipts;
+    refresh_context_size();
+    if (compaction_callbacks.after_compact) compaction_callbacks.after_compact(*added);
+    return {stop_reason::end_turn, {}, true};
 }
 
 } // namespace ode

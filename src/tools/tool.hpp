@@ -46,13 +46,44 @@ struct tool_context {
     std::function<void(std::string_view)> notice{};
 };
 
+enum class tool_result_status { success, error, cancelled, timeout, unknown };
+
 struct tool_output {
-    std::string text;      // sent to the model
+    std::string text;      // tool's retained output, not UI copy
     bool is_error = false;
     std::string summary;   // one line for the UI, e.g. "+4 -1" or "12 lines"
     std::string detail;    // optional extra lines for the UI, e.g. a diff
-    std::optional<std::chrono::milliseconds> elapsed{};  // time spent executing, if dispatched
+    std::optional<std::chrono::milliseconds> elapsed{};
+    std::optional<tool_result_status> status{};
+    std::optional<int> exit_code{};
+    std::optional<std::size_t> raw_bytes{};
 };
+
+struct tool_execution_record {
+    std::string call_id;
+    std::string tool_name;
+    json input;
+    tool_result_status status = tool_result_status::unknown;
+    std::string raw_text;
+    std::string display_summary;
+    std::string display_detail;
+    std::optional<std::chrono::milliseconds> elapsed;
+    std::size_t raw_bytes = 0;
+    std::string archive_ref;
+    std::size_t session_seq = 0;
+    bool read_only = false;
+    std::optional<int> exit_code{};
+
+    bool failed() const {
+        return status != tool_result_status::success;
+    }
+};
+
+const char* tool_status_name(tool_result_status status);
+tool_result_status tool_status_from_name(std::string_view name);
+tool_result_status classify_tool_result(const tool_output& output);
+json to_json(const tool_execution_record& record);
+tool_execution_record tool_execution_from_json(const json& value);
 
 enum class tool_access { read, write, execute };
 

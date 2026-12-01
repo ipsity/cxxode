@@ -93,6 +93,8 @@ public:
             if (result.status != 0 && (result.status < 200 || result.status >= 300)) {
                 reply.complete = false;
                 reply.stop = stop_reason::error;
+                reply.context_overflow = is_context_overflow(json::parse(result.body, nullptr, false));
+                reply.output_limited = false;
                 reply.error = error_message(result);
             } else if (!result.error.empty()) {
                 reply.complete = false;
@@ -109,6 +111,19 @@ private:
 };
 
 } // namespace
+
+bool is_context_overflow(const json& error) {
+    if (!error.is_object()) return false;
+    if (error.contains("error") && error["error"].is_object()) return is_context_overflow(error["error"]);
+    if (error.contains("code") && error["code"] == "context_length_exceeded") return true;
+    const auto it = error.find("message");
+    if (it == error.end() || !it->is_string()) return false;
+    auto message = it->get<std::string>();
+    for (auto& c : message) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return message.find("maximum context length") != std::string::npos || message.find("prompt is too long") != std::string::npos ||
+           message.find("exceeds the context window") != std::string::npos || message.find("context window has been exceeded") != std::string::npos ||
+           message.find("prompt too long:") != std::string::npos;
+}
 
 std::unique_ptr<stream_parser> make_parser(protocol kind, const stream_events& events) {
     switch (kind) {

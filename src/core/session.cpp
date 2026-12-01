@@ -25,25 +25,60 @@ bool session_log::open(const fs::path& path) {
     close();
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
+    seq_ = 0;
+    write_failed_ = false;
+    bool needs_newline = false;
+    {
+        std::ifstream in(path, std::ios::binary);
+        std::string line;
+        while (std::getline(in, line)) ++seq_;
+        if (seq_) {
+            in.clear();
+            in.seekg(-1, std::ios::end);
+            needs_newline = in.get() != '\n';
+        }
+    }
 #ifdef _WIN32
     file_ = _wfopen(path.c_str(), L"ab");
 #else
     file_ = std::fopen(path.c_str(), "ab");
 #endif
     path_ = path;
+    if (file_ && needs_newline && (std::fputc('\n', file_) == EOF || std::fflush(file_) != 0)) close();
     return file_ != nullptr;
 }
 
-void session_log::append(const json& line) {
-    if (!file_) return;
+bool session_log::append(const json& line) {
+    if (!file_ || write_failed_) return false;
     auto text = line.dump(-1, ' ', false, json::error_handler_t::replace);
     text += '\n';
-    std::fwrite(text.data(), 1, text.size(), file_);
-    std::fflush(file_);
+    if (std::fwrite(text.data(), 1, text.size(), file_) != text.size() || std::fflush(file_) != 0) {
+        write_failed_ = true;
+        return false;
+    }
+    ++seq_;
+    return true;
 }
 
-void session_log::append_message(const message& m) {
-    append({{"v", 1}, {"type", "message"}, {"message", to_json(m)}});
+bool session_log::append_message(const message& m, bool tool_refs) {
+    return append({{"v", tool_refs ? 2 : 1}, {"type", "message"}, {"message", to_json(m, !tool_refs)}});
+}
+
+bool session_log::append_execution(std::size_t assistant_index, tool_execution_record& record) {
+    auto stored = to_json(record);
+    stored["session_seq"] = seq_ + 1;
+    if (!append({{"v", 2}, {"type", "tool_execution"}, {"assistant_index", assistant_index},
+                 {"record", std::move(stored)}})) return false;
+    record.session_seq = seq_;
+    if (record.read_only && !record.failed() && record.raw_text.size() >= 4096) {
+        // The execution line is the archive body. Only its locator is indexed separately.
+        const auto ref = "session:" + path_.stem().string() + ":" + std::to_string(record.session_seq);
+        if (append({{"v", 2}, {"type", "archive"}, {"assistant_index", assistant_index},
+                    {"call_id", record.call_id}, {"session_seq", record.session_seq}, {"ref", ref}})) {
+            record.archive_ref = ref;
+        }
+    }
+    return true;
 }
 
 fs::path sessions_dir(const fs::path& workspace) {
@@ -80,18 +115,63 @@ loaded_session load_session(const fs::path& path) {
     while (std::getline(in, line)) {
         auto value = json::parse(line, nullptr, false);
         if (value.is_discarded() || !value.is_object()) continue;
-        const auto type = value.value("type", "");
-        if (type == "message" && value.contains("message")) {
-            out.messages.push_back(message_from_json(value["message"]));
-        } else if (type == "meta") {
-            out.model = value.value("model", out.model);
-        } else if (type == "compact" && value.contains("message")) {
-            // A compaction replaces everything before it with its summary.
-            out.messages.clear();
-            out.messages.push_back(message_from_json(value["message"]));
+        try {
+            const auto type = value.value("type", "");
+            if (type == "message" && value.contains("message")) {
+                auto m = message_from_json(value["message"]);
+                if (value.value("v", 1) == 2 && !out.messages.empty()) {
+                    for (auto& b : m.blocks) {
+                        if (b.type != block::kind::tool_result) continue;
+                        const auto* r = find_execution(out.executions, out.messages.size() - 1, b.id);
+                        b = r ? block::make_tool_result(b.id, r->raw_text, r->failed()) :
+                            block::make_tool_result(b.id, "[Tool result unavailable; execution status unknown]", true);
+                    }
+                }
+                out.messages.push_back(std::move(m));
+            } else if (type == "meta") {
+                out.model = value.value("model", out.model);
+                out.prefer_receipts = value.value("prefer_receipts", out.prefer_receipts);
+            } else if (type == "tool_execution") {
+                const auto index = value.at("assistant_index").get<std::size_t>();
+                if (index >= out.messages.size()) continue;
+                auto record = tool_execution_from_json(value.at("record"));
+                const auto calls = out.messages[index].tool_uses();
+                if (std::ranges::any_of(calls, [&](const block* b) { return b->id == record.call_id && b->name == record.tool_name; })) {
+                    auto id = record.call_id;
+                    out.executions[index].try_emplace(std::move(id), std::move(record));
+                }
+            } else if (type == "archive") {
+                const auto index = value.at("assistant_index").get<std::size_t>();
+                const auto id = value.at("call_id").get<std::string>();
+                if (const auto* record = find_execution(out.executions, index, id);
+                    record && record->session_seq == value.at("session_seq").get<std::size_t>()) {
+                    out.executions.at(index).at(id).archive_ref = value.at("ref").get<std::string>();
+                }
+            } else if (type == "compact" && value.contains("message")) {
+                // Legacy checkpoints covered everything written before this event.
+                if (!out.messages.empty()) out.checkpoints = {{0, out.messages.size(), message_from_json(value.at("message"))}};
+            } else if (type == "compaction") {
+                const auto begin = value.at("begin").get<std::size_t>();
+                const auto end = value.at("end").get<std::size_t>();
+                const auto position = std::ranges::lower_bound(out.checkpoints, begin, {}, &compaction_checkpoint::begin);
+                if (begin < end && end <= out.messages.size() &&
+                    (begin == 0 || starts_user_turn(out.messages[begin]) ||
+                     (position != out.checkpoints.begin() && std::prev(position)->end == begin)) &&
+                    (end == out.messages.size() || starts_user_turn(out.messages[end])) &&
+                    (position == out.checkpoints.begin() || std::prev(position)->end <= begin) &&
+                    (position == out.checkpoints.end() || end <= position->begin)) {
+                    auto summary = message_from_json(value.at("message"));
+                    const auto prefer_receipts = value.value("prefer_receipts", out.prefer_receipts);
+                    if (summary.from == message::role::user && !summary.plain_text().empty()) {
+                        out.checkpoints.insert(position, {begin, end, std::move(summary)});
+                        out.prefer_receipts = prefer_receipts;
+                    }
+                }
+            }
+        } catch (const json::exception&) {
+            // Skip a malformed event without discarding earlier valid history.
         }
     }
-    close_dangling_tool_calls(out.messages);
     return out;
 }
 
@@ -116,30 +196,61 @@ std::vector<session_info> list_sessions(const fs::path& workspace) {
     return out;
 }
 
-void close_dangling_tool_calls(std::vector<message>& messages) {
+bool starts_user_turn(const message& m) {
+    return m.from == message::role::user && std::ranges::none_of(m.blocks, [](const block& b) {
+        return b.type == block::kind::tool_result;
+    });
+}
+
+const tool_execution_record* find_execution(const tool_executions& executions, std::size_t index, std::string_view id) {
+    const auto turn = executions.find(index);
+    if (turn == executions.end()) return nullptr;
+    const auto record = turn->second.find(id);
+    return record == turn->second.end() ? nullptr : &record->second;
+}
+
+void close_dangling_tool_calls(std::vector<message>& messages, const tool_executions& executions, std::size_t source_offset) {
+    std::vector<message> repaired;
+    repaired.reserve(messages.size());
     for (std::size_t i = 0; i < messages.size(); ++i) {
-        if (messages[i].from != message::role::assistant) continue;
-        const auto calls = messages[i].tool_uses();
-        if (calls.empty()) continue;
-        std::set<std::string> answered;
-        const bool has_next = i + 1 < messages.size() && messages[i + 1].from == message::role::user;
-        if (has_next) {
-            for (const auto& b : messages[i + 1].blocks) {
-                if (b.type == block::kind::tool_result) answered.insert(b.id);
+        auto& current = messages[i];
+        const auto calls = current.from == message::role::assistant ? current.tool_uses() : std::vector<const block*>{};
+        if (current.from == message::role::user) {
+            std::erase_if(current.blocks, [](const block& b) { return b.type == block::kind::tool_result; });
+            if (current.blocks.empty()) continue;
+        }
+        if (calls.empty()) {
+            repaired.push_back(std::move(current));
+            continue;
+        }
+        message results{message::role::user, {}};
+        const auto index = i;
+        auto* next = i + 1 < messages.size() && messages[i + 1].from == message::role::user &&
+                     !starts_user_turn(messages[i + 1]) ? &messages[i + 1] : nullptr;
+        std::set<std::string> added;
+        for (const auto* c : calls) {
+            if (!added.insert(c->id).second) continue;
+            const auto matches = [&](const block& b) { return b.type == block::kind::tool_result && b.id == c->id; };
+            const auto found = next ? std::ranges::find_if(next->blocks, matches) : std::vector<block>::iterator{};
+            if (next && found != next->blocks.end()) {
+                results.blocks.push_back(std::move(*found));
+            } else if (const auto* r = find_execution(executions, source_offset + index, c->id)) {
+                results.blocks.push_back(block::make_tool_result(c->id, r->raw_text, r->failed()));
+            } else {
+                results.blocks.push_back(block::make_tool_result(c->id, "[Interrupted: no tool result was recorded; execution status unknown]", true));
             }
         }
-        std::vector<block> missing;
-        for (const auto* c : calls) {
-            if (!answered.contains(c->id)) missing.push_back(block::make_tool_result(c->id, "[Interrupted before this tool ran]", true));
+        if (next) {
+            for (auto& b : next->blocks) if (b.type != block::kind::tool_result) results.blocks.push_back(std::move(b));
+            ++i;
         }
-        if (missing.empty()) continue;
-        if (!has_next) {
-            messages.insert(messages.begin() + static_cast<std::ptrdiff_t>(i + 1), message{message::role::user, {}});
-        }
-        auto& next = messages[i + 1].blocks;
-        // Tool results must come first in the user message.
-        next.insert(next.begin(), missing.begin(), missing.end());
+        std::erase_if(current.blocks, [&](const block& b) {
+            return b.type == block::kind::tool_use && !added.erase(b.id);
+        });
+        repaired.push_back(std::move(current));
+        repaired.push_back(std::move(results));
     }
+    messages = std::move(repaired);
 }
 
 } // namespace ode

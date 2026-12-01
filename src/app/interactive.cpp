@@ -112,7 +112,13 @@ agent_events interactive_ui::make_events() {
     ev.tool_progress = [this](std::string_view s) { push(ev_progress{std::string(s)}); };
     ev.tool_finished = [this](const tool& t, const json& in, const tool_output& o) {
         const auto label = t.name == "Bash" ? ui::one_line(bash_command(in)) : tool_label(t, in, app_.root);
-        push(ev_tool_done{t.name, label, o.summary, o.detail, o.text, o.is_error, o.elapsed});
+        push(ev_tool_done{t.name, label, o.summary, o.detail, o.text, o.is_error, o.elapsed, classify_tool_result(o)});
+    };
+    ev.tool_completed = [this](const tool_execution_record& r) {
+        const auto* t = app_.core->find_tool(r.tool_name);
+        const auto label = !t ? std::string{} : t->name == "Bash" ? ui::one_line(bash_command(r.input)) : tool_label(*t, r.input, app_.root);
+        push(ev_tool_done{r.tool_name, label, r.display_summary, r.display_detail, r.raw_text, r.failed(), r.elapsed,
+                          r.status, r.raw_bytes, r.archive_ref});
     };
     ev.ask = [this](const tool& t, const json& in) {
         auto promise = std::make_shared<std::promise<answer>>();

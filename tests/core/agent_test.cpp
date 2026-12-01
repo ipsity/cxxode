@@ -31,6 +31,9 @@ public:
     }
 };
 
+constexpr std::string_view summary_text = "## Goal\nContinue\n## Constraints & Preferences\nNone\n## Progress\n"
+    "### Done\nRead\n### In Progress\nNone\n### Blocked\nNone\n## Key Decisions\nNone\n## Next Steps\nContinue\n## Critical Context\nNone";
+
 model_reply reply(std::vector<block> blocks, stop_reason stop, bool complete = true) {
     model_reply r;
     r.content.blocks = std::move(blocks);
@@ -332,7 +335,7 @@ TEST_CASE("request timings report first output and distinguish compaction") {
     temp_dir dir;
     scripted_provider p;
     p.replies.push_back(reply({block::make_text("Done.")}, stop_reason::end_turn));
-    p.replies.push_back(reply({block::make_text("Summary.")}, stop_reason::end_turn));
+    p.replies.push_back(reply({block::make_text(std::string(summary_text))}, stop_reason::end_turn));
     p.replies.push_back(reply({}, stop_reason::error, false));
     permission_rules rules;
     agent a(p, {}, rules, dir.path);
@@ -340,8 +343,9 @@ TEST_CASE("request timings report first output and distinguish compaction") {
     std::vector<request_timing> timings;
     ev.request_finished = [&](const request_timing& timing) { timings.push_back(timing); };
     cancel_token cancel;
-    CHECK(a.run("hello", ev, cancel).stop == stop_reason::end_turn);
-    CHECK(a.compact(ev, cancel).stop == stop_reason::end_turn);
+    a.context_settings = {0, 0};
+    CHECK(a.run(std::string(800, 'a'), ev, cancel).stop == stop_reason::end_turn);
+    CHECK(a.compact(ev, cancel).compacted);
     CHECK(a.run("again", ev, cancel).stop == stop_reason::error);
     REQUIRE(timings.size() == 3);
     REQUIRE(timings[0].first_output);
@@ -446,14 +450,14 @@ TEST_CASE("auto-compaction checks the threshold after storing every tool result"
     scripted_provider p;
     auto first = reply({block::make_tool_use("1", "Glob", {{"pattern", "*"}})}, stop_reason::tool_use);
     bool expect_compaction = true;
-    first.tokens.input = 820;
-    SUBCASE("At the threshold") {
-        first.tokens.input = 800;
+    first.tokens.input = 2400;
+    SUBCASE("Below the threshold with room for output") {
+        first.tokens.input = 1600;
         expect_compaction = false;
     }
     p.replies.push_back(std::move(first));
     if (expect_compaction) {
-        auto summary = reply({block::make_text("The user asked to list files.")}, stop_reason::end_turn);
+        auto summary = reply({block::make_text(std::string(summary_text))}, stop_reason::end_turn);
         summary.tokens.output = 10;
         p.replies.push_back(std::move(summary));
     }
@@ -461,7 +465,10 @@ TEST_CASE("auto-compaction checks the threshold after storing every tool result"
 
     permission_rules rules;
     agent a(p, builtin_tools(), rules, dir.path);
-    a.context_window = 1000;
+    a.context_window = 3000;
+    a.context_settings = {0, 1};
+    a.messages = {{message::role::user, {block::make_text(std::string(800, 'a'))}},
+                  {message::role::assistant, {block::make_text("Earlier work")}}};
     agent_events ev;
     int compacted = 0;
     ev.compacted = [&] { ++compacted; };
@@ -469,34 +476,41 @@ TEST_CASE("auto-compaction checks the threshold after storing every tool result"
     CHECK(a.run("List files", ev, cancel).stop == stop_reason::end_turn);
     REQUIRE(p.requests.size() == (expect_compaction ? 3 : 2));
     CHECK(compacted == (expect_compaction ? 1 : 0));
-    const auto& second = p.requests[1];
-    REQUIRE(second.messages.size() >= 3);
-    CHECK(second.messages[2].blocks[0].type == block::kind::tool_result);
-    CHECK(second.messages[2].blocks[0].id == "1");
+    const auto& last = p.requests.back();
+    REQUIRE(last.messages.size() >= 4);
+    CHECK(last.messages.back().blocks[0].type == block::kind::tool_result);
+    CHECK(last.messages.back().blocks[0].id == "1");
     if (expect_compaction) {
+        const auto& second = p.requests[1];
+        REQUIRE(second.messages.size() == 3);
         CHECK(second.tools.empty());
         CHECK(second.messages.back().plain_text().starts_with("Summarise"));
-        CHECK(p.requests.back().messages.front().plain_text().starts_with("[Summary of the earlier conversation]"));
+        CHECK(last.messages.front().plain_text().starts_with("[Summary of the earlier conversation]"));
+        CHECK(last.messages[1].plain_text() == "List files");
+        CHECK(a.context_tokens != 10);
     } else {
-        CHECK_FALSE(second.tools.empty());
+        CHECK_FALSE(last.tools.empty());
     }
 }
 
 TEST_CASE("auto-compaction at the start keeps the new prompt and handles failure or cancellation") {
     temp_dir dir;
     scripted_provider p;
-    auto summary = reply({block::make_text("Earlier summary.")}, stop_reason::end_turn);
+    auto summary = reply({block::make_text(std::string(summary_text))}, stop_reason::end_turn);
+    SUBCASE("Tool call in an otherwise complete summary") {
+        summary.content.blocks.push_back(block::make_tool_use("unexpected", "Read", {{"file_path", "a"}}));
+    }
     SUBCASE("Incomplete summary") { summary.complete = false; summary.stop = stop_reason::error; }
     SUBCASE("Cancelled summary") { summary.complete = false; summary.stop = stop_reason::cancelled; }
-    const auto compact_stop = summary.stop;
+    const auto compact_stop = !summary.content.tool_uses().empty() ? stop_reason::error : summary.stop;
     p.replies.push_back(std::move(summary));
     p.replies.push_back(reply({block::make_text("Done.")}, stop_reason::end_turn));
     permission_rules rules;
-    agent a(p, builtin_tools(), rules, dir.path);
-    a.context_window = 1000;
-    a.context_tokens = 820;
+    agent a(p, {}, rules, dir.path);
+    a.context_window = 1200;
+    a.context_settings = {0, 0};
     a.messages = {
-        {message::role::user, {block::make_text("Earlier request")}},
+        {message::role::user, {block::make_text(std::string(1500, 'a'))}},
         {message::role::assistant, {block::make_text("Earlier reply")}},
         {message::role::user, {block::make_text("Follow-up")}},
         {message::role::assistant, {block::make_text("Previous reply")}},
@@ -505,7 +519,8 @@ TEST_CASE("auto-compaction at the start keeps the new prompt and handles failure
     agent_events ev;
     ev.notice = [&](std::string_view) { ++noticed; };
     cancel_token cancel;
-    const auto result = a.run("New prompt", ev, cancel);
+    const auto new_prompt = "New prompt " + std::string(800, 'b');
+    const auto result = a.run(new_prompt, ev, cancel);
     REQUIRE_FALSE(p.requests.empty());
     CHECK(p.requests[0].messages.size() == 5);
     CHECK(p.requests[0].messages.back().plain_text().starts_with("Summarise"));
@@ -517,8 +532,8 @@ TEST_CASE("auto-compaction at the start keeps the new prompt and handles failure
     } else {
         CHECK(result.stop == stop_reason::end_turn);
         REQUIRE(p.requests.size() == 2);
-        CHECK(p.requests.back().messages.back().plain_text() == "New prompt");
-        CHECK(p.requests.back().messages.size() == (compact_stop == stop_reason::end_turn ? 3 : 5));
+        CHECK(p.requests.back().messages.back().plain_text() == new_prompt);
+        CHECK(p.requests.back().messages.size() == (compact_stop == stop_reason::end_turn ? 2 : 5));
         CHECK(noticed == (compact_stop == stop_reason::error ? 1 : 0));
     }
 }
@@ -585,7 +600,228 @@ TEST_CASE("session log round trip drops a torn line and closes dangling calls") 
     }
     std::ofstream(path, std::ios::app | std::ios::binary) << "{\"type\":\"message\",\"mess";
     auto s = load_session(path);
-    REQUIRE(s.messages.size() == 3);
-    CHECK(s.messages[2].blocks[0].type == block::kind::tool_result);
-    CHECK(s.messages[2].blocks[0].id == "t");
+    REQUIRE(s.messages.size() == 2);
+    const auto projection = project_context(s.messages, s.executions, s.checkpoints, {});
+    REQUIRE(projection.messages.size() == 3);
+    const auto& result = projection.messages.back().blocks[0];
+    CHECK(result.type == block::kind::tool_result);
+    CHECK(result.id == "t");
+    CHECK(result.is_error);
+    CHECK(result.text.find("unknown") != std::string::npos);
+    {
+        session_log log;
+        REQUIRE(log.open(path));
+        REQUIRE(log.append_message({message::role::user, {block::make_text("after restart")}}));
+    }
+    auto resumed = load_session(path);
+    REQUIRE(resumed.messages.size() == 3);
+    CHECK(resumed.messages.back().plain_text() == "after restart");
+}
+
+TEST_CASE("tool execution log recovers completed and interrupted calls in declaration order") {
+    temp_dir dir;
+    const auto path = dir.path / "session.jsonl";
+    const std::string body(5000, 'r');
+    {
+        session_log log;
+        REQUIRE(log.open(path));
+        REQUIRE(log.append_message({message::role::user, {block::make_text("Read two files")}}));
+        REQUIRE(log.append_message({message::role::assistant, {
+            block::make_tool_use("first", "Read", {{"file_path", "a.txt"}}),
+            block::make_tool_use("second", "Read", {{"file_path", "b.txt"}})}}));
+        tool_execution_record first{"first", "Read", {{"file_path", "a.txt"}}, tool_result_status::success,
+                                     body, "Read", "", std::chrono::milliseconds(1), body.size(), {}, 0, true};
+        REQUIRE(log.append_execution(1, first));
+        CHECK_FALSE(first.archive_ref.empty());
+        SUBCASE("Result message persisted without duplicating raw output") {
+            REQUIRE(log.append_message({message::role::user, {block::make_tool_result("first", body, false)}}, true));
+        }
+        SUBCASE("Stopped after persisting the execution and archive") {}
+    }
+    const auto s = load_session(path);
+    const auto* record = find_execution(s.executions, 1, "first");
+    REQUIRE(record);
+    CHECK(record->raw_text == body);
+    CHECK(record->session_seq == 3);
+    CHECK(record->archive_ref == "session:session:3");
+    const auto full = project_context(s.messages, s.executions, s.checkpoints, {0, 1});
+    REQUIRE(full.messages.size() == 3);
+    const auto& results = full.messages.back().blocks;
+    REQUIRE(results.size() == 2);
+    CHECK(results[0].id == "first");
+    CHECK(results[0].text == body);
+    CHECK_FALSE(results[0].is_error);
+    CHECK(results[1].id == "second");
+    CHECK(results[1].is_error);
+}
+
+TEST_CASE("tool execution projection keeps results paired in all provider encoders") {
+    const std::string body(6000, 'x');
+    std::vector<message> source{
+        {message::role::user, {block::make_text("Inspect files")}},
+        {message::role::assistant, {block::make_tool_use("ok", "Read", {{"file_path", "x.txt"}}),
+                                   block::make_tool_use("bad", "Read", {{"file_path", "y.txt"}})}},
+        {message::role::user, {block::make_tool_result("bad", body, true), block::make_tool_result("ok", body, false)}},
+        {message::role::assistant, {block::make_tool_use("recent", "Read", {{"file_path", "z.txt"}})}},
+        {message::role::user, {block::make_tool_result("recent", body, false), block::make_text("New instruction")}}
+    };
+    tool_executions executions;
+    const auto saved = [&](std::string id, tool_result_status status) {
+        return tool_execution_record{id, "Read", {{"file_path", "x.txt"}}, status, body, "", "", {}, body.size(), "session:x:3", 3, true};
+    };
+    executions[1].emplace("ok", saved("ok", tool_result_status::success));
+    executions[1].emplace("bad", saved("bad", tool_result_status::timeout));
+    executions[3].emplace("recent", saved("recent", tool_result_status::success));
+    const auto excerpt = project_context(source, executions, {}, {0, 1});
+    CHECK(excerpt.messages.at(2).blocks.at(0).text.find("Beginning of output") != std::string::npos);
+    model_request request;
+    request.messages = project_context(source, executions, {}, {0, 1}, true).messages;
+    const auto& b = request.messages.at(2).blocks;
+    REQUIRE(b.size() == 2);
+    CHECK(b[0].id == "ok");
+    CHECK(b[0].text.find("session:x:3") != std::string::npos);
+    CHECK(b[0].text.find("x.txt") != std::string::npos);
+    CHECK(b[0].text.size() < 500);
+    CHECK(b[1].id == "bad");
+    CHECK(b[1].text == body);
+    CHECK(request.messages.back().blocks.at(0).text == body);
+    const auto anth = encode_request(protocol::anthropic, request).at("messages");
+    CHECK(anth[1]["content"][0]["id"] == "ok");
+    CHECK(anth[2]["content"][0]["tool_use_id"] == "ok");
+    CHECK(anth[2]["content"][1]["is_error"] == true);
+    const auto chat = encode_request(protocol::openai_chat, request).at("messages");
+    CHECK(chat[1]["tool_calls"][0]["id"] == "ok");
+    CHECK(chat[2]["tool_call_id"] == "ok");
+    CHECK(chat[3]["tool_call_id"] == "bad");
+    const auto responses = encode_request(protocol::openai_responses, request).at("input");
+    CHECK(responses[1]["call_id"] == "ok");
+    CHECK(responses[3]["type"] == "function_call_output");
+    CHECK(responses[3]["call_id"] == "ok");
+    CHECK(responses[4]["call_id"] == "bad");
+}
+
+TEST_CASE("compaction checkpoints replay without rewriting history or summarizing old checkpoints again") {
+    temp_dir dir;
+    const auto path = dir.path / "session.jsonl";
+    session_log log;
+    REQUIRE(log.open(path));
+    const message earlier{message::role::user, {block::make_text("legacy history")}};
+    const message legacy_summary{message::role::user, {block::make_text("legacy checkpoint")}};
+    REQUIRE(log.append_message(earlier));
+    REQUIRE(log.append({{"v", 1}, {"type", "compact"}, {"message", to_json(legacy_summary)}}));
+    scripted_provider p;
+    permission_rules rules;
+    agent a(p, {}, rules, dir.path);
+    a.log = &log;
+    a.restore_session(load_session(path));
+    a.context_settings = {0, 0};
+    agent_events ev;
+    cancel_token cancel;
+    block reasoning;
+    reasoning.type = block::kind::thinking;
+    reasoning.text = "do not summarize this";
+    p.replies.push_back(reply({block::make_text("Done"), reasoning}, stop_reason::end_turn));
+    CHECK(a.run(std::string(900, 'a'), ev, cancel).stop == stop_reason::end_turn);
+    p.replies.push_back(reply({block::make_text(std::string(summary_text))}, stop_reason::end_turn));
+    CHECK(a.compact(ev, cancel).compacted);
+    REQUIRE(p.requests.size() == 2);
+    CHECK_FALSE(p.requests.back().thinking);
+    for (const auto& m : p.requests.back().messages) {
+        CHECK(m.plain_text().find("legacy checkpoint") == std::string::npos);
+        for (const auto& b : m.blocks) CHECK(b.type != block::kind::thinking);
+    }
+    CHECK_FALSE(a.compact(ev, cancel).compacted);
+    CHECK(p.requests.size() == 2);
+    agent restored(p, {}, rules, dir.path);
+    restored.restore_session(load_session(path));
+    REQUIRE(restored.messages.size() == 3);
+    CHECK(restored.messages.front().plain_text() == "legacy history");
+    REQUIRE(restored.checkpoints().size() == 2);
+    CHECK(restored.projection().messages.size() == 2);
+    CHECK(restored.context_tokens == a.context_tokens);
+}
+
+TEST_CASE("compaction handles provider limits without replaying visible output") {
+    temp_dir dir;
+    scripted_provider p;
+    auto failure = decode_stream(protocol::openai_chat,
+        "data: {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Too many tokens\"}}\n\n");
+    REQUIRE(failure.context_overflow);
+    bool retry = true;
+    SUBCASE("Output limit triggers compaction without retrying") {
+        failure = reply({block::make_text("Visible partial answer")}, stop_reason::max_tokens);
+        failure.output_limited = true;
+        retry = false;
+    }
+    p.replies.push_back(std::move(failure));
+    p.replies.push_back(reply({block::make_text(std::string(summary_text))}, stop_reason::end_turn));
+    if (retry) p.replies.push_back(reply({block::make_text("Retried")}, stop_reason::end_turn));
+    permission_rules rules;
+    agent a(p, {}, rules, dir.path);
+    a.context_settings = {0, 0};
+    a.messages = {{message::role::user, {block::make_text(std::string(800, 'a'))}},
+                  {message::role::assistant, {block::make_text("Earlier work")}}};
+    agent_events ev;
+    int compacted = 0;
+    ev.compacted = [&] { ++compacted; };
+    cancel_token cancel;
+    CHECK(a.run("New prompt", ev, cancel).stop == (retry ? stop_reason::end_turn : stop_reason::max_tokens));
+    CHECK(compacted == 1);
+    REQUIRE(p.requests.size() == (retry ? 3 : 2));
+    CHECK(p.requests[1].messages.size() == 3);
+    CHECK(p.requests[1].messages.back().plain_text().starts_with("Summarise"));
+    REQUIRE(a.checkpoints().size() == 1);
+    CHECK(a.checkpoints()[0].end == 2);
+    if (retry) {
+        CHECK(p.requests.back().messages.back().plain_text() == "New prompt");
+    } else {
+        CHECK(a.messages.back().plain_text() == "Visible partial answer");
+    }
+}
+
+TEST_CASE("parallel tool execution commits records in declaration order") {
+    temp_dir dir;
+    scripted_provider p;
+    p.replies.push_back(reply({block::make_tool_use("first", "Read", {{"id", 1}}),
+                               block::make_tool_use("second", "Read", {{"id", 2}})}, stop_reason::tool_use));
+    p.replies.push_back(reply({block::make_text("Done")}, stop_reason::end_turn));
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool second_finished = false;
+    bool ordered_by_fixture = false;
+    tool reader{"Read", "Fixture", json::object(), tool_access::read,
+                [&](const json& input, tool_context&) -> tool_output {
+                    std::unique_lock lock(mutex);
+                    if (input.at("id") == 1) {
+                        ordered_by_fixture = cv.wait_for(lock, std::chrono::seconds(3), [&] { return second_finished; });
+                        return {"Finished first call", false, "done", {}};
+                    }
+                    second_finished = true;
+                    cv.notify_one();
+                    return {"Second call timed out", true, "done", {}, {}, tool_result_status::timeout};
+                }, {}};
+    permission_rules rules;
+    rules.set_mode(permission_mode::yolo);
+    agent a(p, {reader}, rules, dir.path);
+    session_log log;
+    REQUIRE(log.open(dir.path / "session.jsonl"));
+    a.log = &log;
+    std::vector<std::string> finished;
+    agent_events ev;
+    ev.tool_completed = [&](const tool_execution_record& r) { finished.push_back(r.call_id); };
+    cancel_token cancel;
+    CHECK(a.run("Read files", ev, cancel).stop == stop_reason::end_turn);
+    CHECK(ordered_by_fixture);
+    CHECK(finished == std::vector<std::string>{"first", "second"});
+    const auto restored = load_session(log.path());
+    const auto* first = find_execution(restored.executions, 1, "first");
+    const auto* second = find_execution(restored.executions, 1, "second");
+    REQUIRE(first);
+    REQUIRE(second);
+    CHECK(first->status == tool_result_status::success);
+    CHECK(second->status == tool_result_status::timeout);
+    CHECK(first->session_seq < second->session_seq);
+    REQUIRE(p.requests.size() == 2);
+    CHECK(p.requests.back().messages.back().blocks.at(0).id == "first");
+    CHECK(p.requests.back().messages.back().blocks.at(1).is_error);
 }

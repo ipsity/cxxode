@@ -21,6 +21,8 @@ struct process_request {
     std::vector<std::pair<std::string, std::string>> env{};
     std::string command_tail{};  // Raw command line suffix for cmd.exe, which has its own quoting rules.
     bool separate_stderr = false;
+    // 0 = unbounded; otherwise keep only the last N bytes of output in memory.
+    std::size_t max_output_bytes = 0;
 };
 
 struct process_result {
@@ -31,6 +33,12 @@ struct process_result {
     std::string error;   // could not start or observe the process
     std::chrono::milliseconds elapsed{0};
     std::string stderr_output;
+    // Total bytes received on stdout before any cap, and whether the cap dropped
+    // bytes. With merged streams this includes stdout and stderr together.
+    std::size_t output_total_bytes = 0;
+    bool output_truncated = false;
+    std::size_t stderr_total_bytes = 0;
+    bool stderr_truncated = false;
 };
 
 // Closes stdin after sending the supplied input. The whole process tree is killed on timeout,

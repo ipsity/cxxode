@@ -29,6 +29,7 @@ endif()
 # dependency fails at link time instead of compiling silently.
 add_library(ode_base STATIC
     src/base/files.cpp
+    src/base/tail_buffer.cpp
     src/base/text.cpp)
 add_library(ode_platform STATIC
     src/platform/http_winhttp.cpp
@@ -50,6 +51,7 @@ add_library(ode_provider STATIC
     src/provider/openai_responses.cpp
     src/provider/models.cpp)
 add_library(ode_tools STATIC
+    src/tools/tool.cpp
     src/tools/files.cpp
     src/tools/edit_tools.cpp
     src/tools/search_tools.cpp
@@ -58,6 +60,8 @@ add_library(ode_core STATIC
     src/core/version.cpp
     src/core/permission.cpp
     src/core/session.cpp
+    src/core/context.cpp
+    src/core/compaction.cpp
     src/core/agent.cpp
     src/core/prompt.cpp)
 add_library(ode_ext STATIC
