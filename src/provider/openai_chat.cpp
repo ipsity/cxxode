@@ -11,6 +11,7 @@ public:
 
     void event(std::string_view, const json& data) override {
         if (data.contains("error")) {
+            reply_.context_overflow = is_context_overflow(data);
             error_ = data["error"].value("message", data["error"].dump());
             return;
         }
@@ -66,6 +67,7 @@ public:
             reply_.content.blocks.push_back(block::make_tool_use(call.id, call.name, std::move(input)));
         }
         // Some servers omit [DONE]; a finish_reason is then the end marker.
+        reply_.output_limited = finish_ == "length";
         reply_.complete = !finish_.empty() && !broken && error_.empty();
         reply_.error = error_;
         if (!reply_.complete) {

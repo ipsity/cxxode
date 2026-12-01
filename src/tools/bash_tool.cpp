@@ -3,6 +3,7 @@
 #include "base/utf.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 
 namespace ode {
@@ -75,27 +76,75 @@ std::string normalize_shell_output(std::string text) {
     return utf8;
 }
 
+std::string format_bytes(std::size_t bytes) {
+    char buffer[32];
+    if (bytes < 1024) std::snprintf(buffer, sizeof(buffer), "%zu B", bytes);
+    else if (bytes < 1024 * 1024) std::snprintf(buffer, sizeof(buffer), "%.1f KB", bytes / 1024.0);
+    else std::snprintf(buffer, sizeof(buffer), "%.1f MB", bytes / (1024.0 * 1024.0));
+    return buffer;
+}
+
+// The tail retained by run_process may start mid-character or mid-line; the model
+// should not see that fragment. Skip a partial UTF-8 head, then a partial first line.
+std::string_view complete_tail(std::string_view tail) {
+    while (!tail.empty() && (static_cast<unsigned char>(tail.front()) & 0xc0) == 0x80) tail.remove_prefix(1);
+    if (const auto newline = tail.find('\n'); newline != std::string_view::npos) tail.remove_prefix(newline + 1);
+    return tail;
+}
+
 tool_output bash_tool(const json& input, tool_context& ctx) {
     const auto command = input.value("command", std::string{});
     if (command.empty()) return {"command is required.", true, "failed", {}};
     constexpr std::int64_t max_timeout_ms = 2147483647;
+    constexpr std::size_t max_command_output_bytes = 64 * 1024;
     auto timeout = std::clamp<std::int64_t>(input.value("timeout", std::int64_t{120000}), 1000, max_timeout_ms);
     if (ctx.deadline) {
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
             *ctx.deadline - std::chrono::steady_clock::now()).count();
-        if (remaining <= 0) return {"CodeMode execution deadline exceeded", true, "timeout", {}};
+        if (remaining <= 0) return {"CodeMode execution deadline exceeded", true, "timeout", {}, {}, tool_result_status::timeout};
         timeout = std::min<std::int64_t>(timeout, remaining);
     }
     const auto& sh = detect_shell();
     process_request req{sh.program, sh.prefix, ctx.root, std::chrono::milliseconds(timeout)};
     req.arguments.push_back(command);
+    req.max_output_bytes = max_command_output_bytes;
+
+    // Live output is bounded here so a runaway command cannot flood the event queue,
+    // and it is never transcoded per chunk: a multi-byte character may span two pipe
+    // reads, and per-chunk conversion would mangle it. The final result is normalized
+    // as a whole instead. A few bytes are reserved so the truncation notice still fits
+    // inside the UI's own live_output_limit budget.
+    constexpr std::string_view live_truncation_notice = "\n… 输出过长，实时显示已截断\n";
+    const std::size_t live_data_budget =
+        live_output_limit > live_truncation_notice.size() ? live_output_limit - live_truncation_notice.size() : 0;
+    std::size_t streamed = 0;
+    bool live_truncated = false;
     cancel_token never;
     auto r = run_process(req, ctx.cancel ? *ctx.cancel : never, [&](std::string_view chunk) {
-        if (ctx.output) ctx.output(normalize_shell_output(std::string(chunk)));
+        if (!ctx.output || live_truncated) return;
+        const std::size_t remaining = live_data_budget - streamed;
+        if (chunk.size() <= remaining) {
+            ctx.output(chunk);
+            streamed += chunk.size();
+            return;
+        }
+        std::size_t count = remaining;
+        while (count > 0 && (static_cast<unsigned char>(chunk[count]) & 0xc0) == 0x80) --count;
+        if (count > 0) ctx.output(chunk.substr(0, count));
+        streamed = live_data_budget;
+        live_truncated = true;
+        ctx.output(live_truncation_notice);
     });
     if (!r.error.empty()) return {"Could not start " + sh.name + ": " + r.error, true, "failed to start", {}};
 
-    std::string text = clip(normalize_shell_output(std::move(r.output)), 30000);
+    std::string text;
+    if (r.output_truncated) {
+        const auto tail = complete_tail(r.output);
+        text = normalize_shell_output(std::string(tail));
+        text += "\n[输出已截断：显示最后 " + format_bytes(tail.size()) + "，共 " + format_bytes(r.output_total_bytes) + "]";
+    } else {
+        text = normalize_shell_output(std::move(r.output));
+    }
     std::string summary;
     bool error = false;
     if (r.cancelled) {
@@ -113,7 +162,9 @@ tool_output bash_tool(const json& input, tool_context& ctx) {
         error = code != 0;
     }
     if (text.empty()) text = "(no output)";
-    return {text, error, summary, {}};
+    const auto status = r.cancelled ? tool_result_status::cancelled : r.timed_out ? tool_result_status::timeout :
+                        !r.exit_code ? tool_result_status::unknown : error ? tool_result_status::error : tool_result_status::success;
+    return {std::move(text), error, std::move(summary), {}, {}, status, r.exit_code, r.output_total_bytes};
 }
 
 } // namespace
@@ -237,7 +288,7 @@ std::vector<tool> builtin_tools() {
     tools.push_back({"Bash",
                      "Run a shell command in the workspace directory (" + detect_shell().name +
                          " on this machine). stdin is closed; interactive programs will not work. Output is "
-                         "truncated to 30000 characters. Default timeout 120000 ms, maximum 2147483647 ms.",
+                         "truncated to the last 64 KB. Default timeout 120000 ms, maximum 2147483647 ms.",
                      {{"type", "object"},
                       {"properties",
                        {{"command", {{"type", "string"}}},

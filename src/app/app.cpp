@@ -26,17 +26,15 @@ void app::refresh_credentials() {
 bool app::open_session(const std::optional<fs::path>& resume) {
     log.close();
     if (resume) {
-        auto loaded = load_session(*resume);
-        core->messages = std::move(loaded.messages);
+        core->restore_session(load_session(*resume));
         session_id = resume->stem().string();
         log.open(*resume);
     } else {
-        core->messages.clear();
+        core->restore_session({});
         session_id = new_session_id();
         log.open(sessions_dir(root) / (session_id + ".jsonl"));
         log.append({{"v", 1}, {"type", "meta"}, {"model", core->model}, {"cwd", root.generic_string()}});
     }
-    core->context_tokens = 0;
     core->log = log.is_open() ? &log : nullptr;
     return log.is_open();
 }
@@ -46,6 +44,7 @@ void app::set_model(const std::string& requested, std::size_t context_window) {
     core->model = model;
     if (context_window == 0) context_window = known_model_context_window(provider_cfg, model);
     core->context_window = context_window != 0 ? context_window : default_context_window;
+    core->refresh_context_size();
     if (log.is_open()) log.append({{"v", 1}, {"type", "meta"}, {"model", model}});
 }
 

@@ -47,6 +47,7 @@ public:
             }
         } else if (type == "response.failed" || type == "error") {
             const auto& e = type == "error" ? data : data["response"]["error"];
+            reply_.context_overflow = is_context_overflow(e);
             reply_.error = e.is_object() ? e.value("message", e.dump()) : data.dump();
         }
     }
@@ -76,6 +77,7 @@ public:
                 reply_.content.blocks.push_back(std::move(b));
             }
         }
+        reply_.output_limited = incomplete_reason_ == "max_output_tokens";
         reply_.complete = completed_ && !broken && reply_.error.empty();
         if (!reply_.complete) {
             reply_.stop = stop_reason::error;

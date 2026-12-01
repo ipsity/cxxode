@@ -48,7 +48,7 @@ struct usage {
     double cost_usd(std::string_view model) const;
 };
 
-json to_json(const message& value);
+json to_json(const message& value, bool include_result_text = true);
 message message_from_json(const json& value);
 
 } // namespace ode

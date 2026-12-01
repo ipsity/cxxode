@@ -31,6 +31,9 @@ struct ev_tool_done {
     std::string name, label, summary, detail, full;
     bool error = false;
     std::optional<std::chrono::milliseconds> elapsed;
+    tool_result_status status = tool_result_status::unknown;
+    std::size_t raw_bytes = 0;
+    std::string archive_ref{};
 };
 struct ev_ask { std::string name, label, rule; std::shared_ptr<std::promise<answer>> reply; };
 struct ev_usage { std::size_t context = 0, input = 0, output = 0; };

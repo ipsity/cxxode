@@ -221,9 +221,7 @@ bool interactive_ui::command(const std::string& line) {
         }
     }
     else if (name == "/clear") {
-        core.messages.clear();
         core.total = {};
-        core.context_tokens = 0;
         usage_ = {};
         app_.open_session(std::nullopt);
         screen_.clear_screen();

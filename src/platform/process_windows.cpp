@@ -1,3 +1,4 @@
+#include "base/tail_buffer.hpp"
 #include "platform/process.hpp"
 #include "platform/win_util.hpp"
 
@@ -160,9 +161,18 @@ process_result run_process(const process_request& request, cancel_token& cancel,
     std::thread reader([&] {
         char buffer[8192];
         DWORD received = 0;
+        tail_buffer tail(request.max_output_bytes);
         while (ReadFile(read_end.get(), buffer, sizeof(buffer), &received, nullptr) && received) {
-            result.output.append(buffer, received);
+            if (request.max_output_bytes == 0) result.output.append(buffer, received);
+            else tail.append({buffer, received});
             if (on_output) on_output({buffer, received});
+        }
+        if (request.max_output_bytes == 0) {
+            result.output_total_bytes = result.output.size();
+        } else {
+            result.output = tail.str();
+            result.output_total_bytes = tail.total_bytes();
+            result.output_truncated = tail.truncated();
         }
     });
     std::thread error_reader;
@@ -170,8 +180,18 @@ process_result run_process(const process_request& request, cancel_token& cancel,
         error_reader = std::thread([&] {
             char buffer[8192];
             DWORD received = 0;
-            while (ReadFile(stderr_read.get(), buffer, sizeof(buffer), &received, nullptr) && received)
-                result.stderr_output.append(buffer, received);
+            tail_buffer tail(request.max_output_bytes);
+            while (ReadFile(stderr_read.get(), buffer, sizeof(buffer), &received, nullptr) && received) {
+                if (request.max_output_bytes == 0) result.stderr_output.append(buffer, received);
+                else tail.append({buffer, received});
+            }
+            if (request.max_output_bytes == 0) {
+                result.stderr_total_bytes = result.stderr_output.size();
+            } else {
+                result.stderr_output = tail.str();
+                result.stderr_total_bytes = tail.total_bytes();
+                result.stderr_truncated = tail.truncated();
+            }
         });
     }
     // A hook can fill an output pipe without ever reading stdin. The timeout must cover both sides.

@@ -1,4 +1,5 @@
 #include "app/interactive.hpp"
+#include "base/text.hpp"
 
 namespace ode {
 
@@ -193,7 +194,8 @@ void interactive_ui::apply(ev_tool_start& e) {
 }
 
 void interactive_ui::apply(ev_progress& e) {
-    constexpr std::size_t output_limit = 30000;
+    // Backstop; well-behaved tools already cap themselves to live_output_limit.
+    constexpr std::size_t output_limit = live_output_limit;
     if (command_output_truncated_) return;
     auto count = std::min(e.text.size(), output_limit - command_output_bytes_);
     if (count < e.text.size()) {
@@ -226,7 +228,9 @@ void interactive_ui::apply(ev_tool_done& e) {
     const auto summary = e.summary.empty() ? std::string{} : "  " + e.summary;
     const int fixed = 4 + text::width(head) + text::width(duration) + text::width(summary);
     const auto label = bash ? std::string{} : text::keep_head(e.label, std::max(0, columns - fixed));
-    const auto status = e.error ? paint(tone::failure, "✗ 失败") : paint(tone::success, "✓ 成功");
+    const auto status = !e.error ? paint(tone::success, "✓ 成功") : paint(tone::failure,
+        e.status == tool_result_status::timeout ? "✗ 超时" : e.status == tool_result_status::cancelled ? "✗ 已取消" :
+        e.status == tool_result_status::unknown ? "✗ 状态未知" : "✗ 失败");
 
     screen_.commit(" " + status + "  " + paint(tone::bold, head) + paint(tone::dim, duration) +
                    (label.empty() ? "" : " " + paint(tone::accent, label)) +
@@ -359,9 +363,9 @@ void interactive_ui::apply(ev_done& e) {
     } else if (r.stop == stop_reason::error || !r.error.empty()) {
         note(r.error.empty() ? "出错了" : r.error, r.stop == stop_reason::error ? tone::error : tone::dim);
     } else if (e.compact) {
-        note("上下文已压缩", tone::dim);
-        usage_.context = app_.core->context_tokens;
+        note(r.compacted ? "上下文已压缩" : "没有可压缩的旧内容", tone::dim);
     }
+    usage_.context = app_.core->context_tokens;
     // Text typed while the model was finishing becomes the next turn.
     std::vector<std::string> leftover;
     {

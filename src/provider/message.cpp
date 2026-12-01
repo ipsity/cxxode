@@ -62,11 +62,11 @@ std::vector<const block*> message::tool_uses() const {
     return out;
 }
 
-json to_json(const message& value) {
+json to_json(const message& value, bool include_result_text) {
     json blocks = json::array();
     for (const auto& b : value.blocks) {
         json item{{"type", kind_names[static_cast<int>(b.type)]}};
-        if (!b.text.empty()) item["text"] = b.text;
+        if (!b.text.empty() && (include_result_text || b.type != block::kind::tool_result)) item["text"] = b.text;
         if (!b.id.empty()) item["id"] = b.id;
         if (!b.name.empty()) item["name"] = b.name;
         if (!b.input.is_null()) item["input"] = b.input;

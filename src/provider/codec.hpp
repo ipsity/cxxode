@@ -21,6 +21,7 @@ std::unique_ptr<stream_parser> make_parser(protocol kind, const stream_events& e
 json encode_anthropic(const model_request& request);
 json encode_chat(const model_request& request);
 json encode_responses(const model_request& request);
+bool is_context_overflow(const json& error);
 
 std::unique_ptr<stream_parser> make_anthropic_parser(const stream_events& events);
 std::unique_ptr<stream_parser> make_chat_parser(const stream_events& events);
